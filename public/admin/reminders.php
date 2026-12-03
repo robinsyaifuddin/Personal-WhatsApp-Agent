@@ -265,13 +265,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $dbConnected) {
     }
 }
 
-// Filters & Month Navigation
-$selectedMonth = isset($_GET['month']) && preg_match('/^\d{4}-\d{2}$/', $_GET['month'])
-    ? $_GET['month']
-    : date('Y-m');
+// Filters & Week Navigation
 $selectedDate = isset($_GET['date']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $_GET['date'])
     ? $_GET['date']
     : '';
+$weekAnchor = isset($_GET['week']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $_GET['week'])
+    ? $_GET['week']
+    : ($selectedDate !== '' ? $selectedDate : date('Y-m-d'));
 $modeFilter = isset($_GET['mode']) && in_array($_GET['mode'], ['all', 'routine', 'fixed', 'floating'], true)
     ? $_GET['mode']
     : 'all';
@@ -335,30 +335,98 @@ if ($pdo) {
     }
 }
 
-// Calendar Calculation
-$monthStartTs = strtotime($selectedMonth . '-01');
-$currentYear = (int) date('Y', $monthStartTs);
-$currentMonth = (int) date('m', $monthStartTs);
-$daysInMonth = (int) cal_days_in_month(CAL_GREGORIAN, $currentMonth, $currentYear);
-$firstDayOfWeek = (int) date('w', $monthStartTs);
+// Weekly Time-Grid Calendar Calculation (Sun..Sat)
 $todayYmd = date('Y-m-d');
-$prevMonth = date('Y-m', strtotime('-1 month', $monthStartTs));
-$nextMonth = date('Y-m', strtotime('+1 month', $monthStartTs));
+$anchorTs = strtotime($weekAnchor);
+$anchorDow = (int) date('w', $anchorTs); // 0=Sun..6=Sat
+$weekStartTs = strtotime("-{$anchorDow} days", $anchorTs);
+$weekEndTs = strtotime('+6 days', $weekStartTs);
+$prevWeekDate = date('Y-m-d', strtotime('-7 days', $weekStartTs));
+$nextWeekDate = date('Y-m-d', strtotime('+7 days', $weekStartTs));
 
-$calendarDayMap = [];
+$dayShortMap = ['MIN', 'SEN', 'SEL', 'RAB', 'KAM', 'JUM', 'SAB'];
+$weekDays = [];
+for ($i = 0; $i < 7; $i++) {
+    $dTs = strtotime("+{$i} days", $weekStartTs);
+    $dYmd = date('Y-m-d', $dTs);
+    $weekDays[] = [
+        'date' => $dYmd,
+        'dayShort' => $dayShortMap[$i],
+        'dayNum' => date('j', $dTs),
+        'isoDay' => (string) date('N', $dTs),
+        'isToday' => ($dYmd === $todayYmd),
+        'isSelected' => ($dYmd === $selectedDate),
+    ];
+}
+
+$weekDatesSet = array_flip(array_column($weekDays, 'date'));
+$weekGridEvents = [];
+$routineScheduledKeys = [];
+$minHour = 6;
+$maxHour = 21;
+
 foreach ($allReminders as $r) {
     if ($r['status'] === 'cancelled') {
         continue;
     }
-    $time = strtotime($r['due_time']);
-    if (date('Y-m', $time) === $selectedMonth) {
-        $d = (int) date('j', $time);
-        $calendarDayMap[$d]['total'] = ($calendarDayMap[$d]['total'] ?? 0) + 1;
-        if (($r['schedule_mode'] ?? 'fixed') === 'routine') {
-            $calendarDayMap[$d]['routine'] = ($calendarDayMap[$d]['routine'] ?? 0) + 1;
-        } else {
-            $calendarDayMap[$d]['request'] = ($calendarDayMap[$d]['request'] ?? 0) + 1;
+    $ts = strtotime($r['due_time']);
+    $dYmd = date('Y-m-d', $ts);
+    if (!isset($weekDatesSet[$dYmd])) {
+        continue;
+    }
+    $hr = (int) date('G', $ts);
+    $minHour = min($minHour, $hr);
+    $maxHour = max($maxHour, $hr);
+
+    if (!empty($r['routine_id'])) {
+        $routineScheduledKeys[$dYmd . '_' . (int) $r['routine_id']] = true;
+    }
+
+    $weekGridEvents[$dYmd][$hr][] = [
+        'type' => 'reminder',
+        'id' => (int) $r['id'],
+        'title' => $r['task'],
+        'time' => date('H:i', $ts),
+        'schedule_mode' => $r['schedule_mode'] ?? 'fixed',
+        'category' => $r['category'] ?? 'personal',
+        'activity_status' => $r['activity_status'] ?? 'pending',
+    ];
+}
+
+// Project active routines onto all days of the displayed week
+foreach ($weekDays as $wd) {
+    foreach ($allRoutines as $rt) {
+        if (empty($rt['is_active'])) {
+            continue;
         }
+        $key = $wd['date'] . '_' . (int) $rt['id'];
+        if (isset($routineScheduledKeys[$key])) {
+            continue;
+        }
+        $days = array_filter(array_map('trim', explode(',', (string) $rt['days_of_week'])));
+        if (!in_array($wd['isoDay'], $days, true)) {
+            continue;
+        }
+        $hr = (int) substr((string) $rt['trigger_time'], 0, 2);
+        $minHour = min($minHour, $hr);
+        $maxHour = max($maxHour, $hr);
+        $weekGridEvents[$wd['date']][$hr][] = [
+            'type' => 'routine',
+            'id' => (int) $rt['id'],
+            'title' => $rt['title'],
+            'time' => substr((string) $rt['trigger_time'], 0, 5),
+            'schedule_mode' => 'routine',
+            'category' => $rt['category'] ?? 'personal',
+            'activity_status' => 'pending',
+        ];
+    }
+}
+
+// Sort events inside each hour slot by exact minute
+foreach ($weekGridEvents as $dKey => $hoursArr) {
+    foreach ($hoursArr as $hKey => $items) {
+        usort($items, static fn(array $a, array $b) => strcmp($a['time'], $b['time']));
+        $weekGridEvents[$dKey][$hKey] = $items;
     }
 }
 
@@ -421,32 +489,149 @@ $filteredReminders = array_values(array_filter($allReminders, static function (a
         color: #FFFFFF;
         border-color: #2563EB;
     }
-    .cal-day-link {
+    .week-grid-scroll {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+    }
+    .week-grid-table {
+        width: 100%;
+        min-width: 780px;
+        border-collapse: collapse;
+        table-layout: fixed;
+    }
+    .week-grid-table th.time-col,
+    .week-grid-table td.time-col {
+        width: 58px;
+        text-align: right;
+        padding-right: 10px;
+        vertical-align: top;
+        font-size: 0.7rem;
+        font-weight: 600;
+        color: #9CA3AF;
+        border-right: 1px solid #E5E7EB;
+        background: #FFFFFF;
+    }
+    .week-grid-table th.day-col-head {
+        text-align: center;
+        padding: 8px 4px 10px;
+        border-bottom: 1px solid #E5E7EB;
+        border-right: 1px solid #F3F4F6;
+        background: #FFFFFF;
+    }
+    .week-grid-table th.day-col-head:last-child,
+    .week-grid-table td.slot-cell:last-child {
+        border-right: none;
+    }
+    .week-day-link {
         text-decoration: none;
-        display: flex;
+        display: inline-flex;
         flex-direction: column;
         align-items: center;
-        justify-content: center;
-        min-height: 54px;
-        border-radius: 12px;
-        padding: 4px;
-        transition: transform 0.15s ease, border-color 0.15s ease;
-    }
-    .cal-day-link:hover {
-        transform: translateY(-1px);
-        border-color: #93C5FD !important;
-    }
-    .cal-dot-row {
-        display: flex;
-        align-items: center;
         gap: 3px;
-        margin-top: 3px;
+        padding: 4px 10px;
+        border-radius: 12px;
+        transition: background 0.15s ease;
     }
-    .cal-dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        display: inline-block;
+    .week-day-link:hover {
+        background: #F3F4F6;
+    }
+    .week-day-name {
+        font-size: 0.68rem;
+        font-weight: 700;
+        color: #6B7280;
+        letter-spacing: 0.04em;
+    }
+    .week-day-num {
+        width: 30px;
+        height: 30px;
+        border-radius: 9999px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 0.92rem;
+        font-weight: 700;
+        color: #111827;
+    }
+    .week-day-num.is-today {
+        background: #2563EB;
+        color: #FFFFFF;
+        font-weight: 800;
+    }
+    .week-day-num.is-selected {
+        background: #111827;
+        color: #FFFFFF;
+        font-weight: 800;
+    }
+    .week-grid-table td.slot-cell {
+        height: 46px;
+        vertical-align: top;
+        padding: 3px 4px;
+        border-bottom: 1px solid #F3F4F6;
+        border-right: 1px solid #F3F4F6;
+        cursor: pointer;
+        transition: background 0.12s ease;
+    }
+    .week-grid-table td.slot-cell:hover {
+        background: #F8FAFC;
+    }
+    .week-grid-table td.slot-cell.is-today-col {
+        background: #FAFCFF;
+    }
+    .cal-event-pill {
+        display: block;
+        width: 100%;
+        text-align: left;
+        border: none;
+        border-radius: 7px;
+        padding: 4px 7px;
+        margin-bottom: 3px;
+        font-size: 0.72rem;
+        line-height: 1.25;
+        cursor: pointer;
+        transition: transform 0.12s ease, opacity 0.12s ease;
+        border-left: 3px solid transparent;
+    }
+    .cal-event-pill:last-child {
+        margin-bottom: 0;
+    }
+    .cal-event-pill:hover {
+        transform: translateY(-1px);
+    }
+    .cal-event-pill.cat-work {
+        background: #EFF6FF;
+        color: #1E3A8A;
+        border-left-color: #2563EB;
+    }
+    .cal-event-pill.cat-health {
+        background: #ECFDF5;
+        color: #065F46;
+        border-left-color: #10B981;
+    }
+    .cal-event-pill.cat-personal {
+        background: #FEF3C7;
+        color: #92400E;
+        border-left-color: #F59E0B;
+    }
+    .cal-event-pill.cat-other {
+        background: #F3E8FF;
+        color: #581C87;
+        border-left-color: #9333EA;
+    }
+    .cal-event-pill.is-done {
+        opacity: 0.55;
+        text-decoration: line-through;
+    }
+    .cal-event-title {
+        font-weight: 700;
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .cal-event-time {
+        font-size: 0.65rem;
+        font-weight: 600;
+        opacity: 0.85;
     }
     .quick-act-btn {
         border: 1px solid #E5E7EB;
@@ -494,7 +679,7 @@ $filteredReminders = array_values(array_filter($allReminders, static function (a
     </div>
 
     <div class="d-flex align-items-center gap-2 flex-wrap">
-        <a href="?month=<?= date('Y-m') ?>&date=<?= $todayYmd ?>" class="pill-date-btn text-decoration-none">
+        <a href="?week=<?= $todayYmd ?>&date=<?= $todayYmd ?>" class="pill-date-btn text-decoration-none">
             <i class="fa-regular fa-calendar"></i>
             <span>Hari Ini: <?= date('D, d M Y') ?></span>
         </a>
@@ -566,104 +751,92 @@ $filteredReminders = array_values(array_filter($allReminders, static function (a
     </div>
 </div>
 
-<!-- Main Row: Interactive Calendar (Left 7) & Dual-Mode Creator Form (Right 5) -->
-<div class="row g-4 mb-4">
-    <!-- Col Left: Interactive Month Calendar -->
-    <div class="col-lg-7">
-        <div class="oripio-card h-100 d-flex flex-column justify-content-between">
-            <div>
-                <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-                    <div class="d-flex align-items-center gap-2">
-                        <i class="fa-regular fa-calendar-days fs-5"></i>
-                        <h6 class="fw-extrabold mb-0" style="color: var(--text-heading);">Kalender <?= date('F Y', $monthStartTs) ?></h6>
-                    </div>
-                    <div class="d-flex align-items-center gap-2">
-                        <a href="?month=<?= $prevMonth ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-2"><i class="fa-solid fa-chevron-left small"></i></a>
-                        <a href="?month=<?= date('Y-m') ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-3 fw-semibold" style="font-size: 0.75rem;">Bulan Ini</a>
-                        <a href="?month=<?= $nextMonth ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-2"><i class="fa-solid fa-chevron-right small"></i></a>
-                    </div>
-                </div>
-
-                <div class="row g-1 text-center mb-2" style="font-size: 0.74rem; font-weight: 700; color: var(--text-muted);">
-                    <div class="col">MIN</div>
-                    <div class="col">SEN</div>
-                    <div class="col">SEL</div>
-                    <div class="col">RAB</div>
-                    <div class="col">KAM</div>
-                    <div class="col">JUM</div>
-                    <div class="col">SAB</div>
-                </div>
-
-                <div class="row g-1 text-center">
-                    <?php
-                    for ($blank = 0; $blank < $firstDayOfWeek; $blank++) {
-                        echo '<div class="col"><div class="p-2 text-muted opacity-25">&bull;</div></div>';
-                    }
-
-                    $currentColCount = $firstDayOfWeek;
-                    for ($d = 1; $d <= $daysInMonth; $d++) {
-                        $dateStr = sprintf('%s-%02d', $selectedMonth, $d);
-                        $isToday = ($dateStr === $todayYmd);
-                        $isSelected = ($dateStr === $selectedDate);
-                        $dayInfo = $calendarDayMap[$d] ?? null;
-                        $eventCount = $dayInfo['total'] ?? 0;
-                        $hasRoutine = !empty($dayInfo['routine']);
-                        $hasRequest = !empty($dayInfo['request']);
-
-                        $cellBg = $isSelected ? '#111827' : ($isToday ? '#2563EB' : ($eventCount > 0 ? '#F8FAFC' : '#FFFFFF'));
-                        $numColor = ($isToday || $isSelected) ? '#FFFFFF' : 'var(--text-heading)';
-                        $border = ($isToday || $isSelected) ? '1px solid transparent' : '1px solid #E5E7EB';
-
-                        echo '<div class="col">';
-                        echo '<a href="?month=' . urlencode($selectedMonth) . '&date=' . urlencode($dateStr) . '&mode=' . urlencode($modeFilter) . '#agendaPanel" class="cal-day-link" style="background: ' . $cellBg . '; border: ' . $border . ';">';
-                        echo '<span style="font-size: 0.85rem; font-weight: ' . (($isToday || $isSelected) ? '800' : '600') . '; color: ' . $numColor . ';">' . $d . '</span>';
-
-                        if ($eventCount > 0) {
-                            echo '<div class="cal-dot-row">';
-                            if ($hasRoutine) {
-                                echo '<span class="cal-dot" style="background: ' . (($isToday || $isSelected) ? '#86EFAC' : '#059669') . ';" title="Ada Rutinitas"></span>';
-                            }
-                            if ($hasRequest) {
-                                echo '<span class="cal-dot" style="background: ' . (($isToday || $isSelected) ? '#93C5FD' : '#2563EB') . ';" title="Ada Jadwal Fleksibel"></span>';
-                            }
-                            echo '<span style="font-size: 0.65rem; font-weight: 700; color: ' . (($isToday || $isSelected) ? '#E5E7EB' : '#4B5563') . ';">' . $eventCount . '</span>';
-                            echo '</div>';
-                        }
-
-                        echo '</a></div>';
-
-                        $currentColCount++;
-                        if ($currentColCount % 7 === 0 && $d < $daysInMonth) {
-                            echo '</div><div class="row g-1 text-center mt-1">';
-                        }
-                    }
-
-                    $remaining = (7 - ($currentColCount % 7)) % 7;
-                    for ($blank = 0; $blank < $remaining; $blank++) {
-                        echo '<div class="col"><div class="p-2 text-muted opacity-25">&bull;</div></div>';
-                    }
-                    ?>
-                </div>
+<!-- Full-Width Weekly Time-Grid Calendar (Image 2 Layout) -->
+<div class="oripio-card mb-4">
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+            <a href="?week=<?= $todayYmd ?>&date=<?= $todayYmd ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-3 fw-bold" style="font-size: 0.8rem;">
+                Today
+            </a>
+            <div class="d-inline-flex align-items-center gap-1">
+                <a href="?week=<?= $prevWeekDate ?>&date=<?= urlencode($selectedDate) ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-2"><i class="fa-solid fa-chevron-left small"></i></a>
+                <a href="?week=<?= $nextWeekDate ?>&date=<?= urlencode($selectedDate) ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-2"><i class="fa-solid fa-chevron-right small"></i></a>
             </div>
+            <h6 class="fw-extrabold mb-0 ms-1" style="color: var(--text-heading);">
+                <?= date('d M', $weekStartTs) ?> - <?= date('d M Y', $weekEndTs) ?>
+            </h6>
+        </div>
 
-            <div class="d-flex justify-content-between align-items-center pt-3 mt-3 border-top flex-wrap gap-2" style="font-size: 0.76rem;">
-                <div class="d-flex align-items-center gap-3 text-muted">
-                    <span><span class="cal-dot me-1" style="background:#059669;"></span> Rutinitas Harian</span>
-                    <span><span class="cal-dot me-1" style="background:#2563EB;"></span> Jadwal Request</span>
-                </div>
-                <?php if ($selectedDate !== ''): ?>
-                    <a href="?month=<?= urlencode($selectedMonth) ?>&mode=<?= urlencode($modeFilter) ?>#agendaPanel" class="text-decoration-none fw-bold text-primary">
-                        Tampilkan Semua Tanggal
-                    </a>
-                <?php else: ?>
-                    <span class="text-muted">Klik tanggal untuk filter agenda</span>
-                <?php endif; ?>
-            </div>
+        <div class="d-flex align-items-center gap-3 flex-wrap" style="font-size: 0.74rem;">
+            <span class="d-inline-flex align-items-center gap-1 text-muted"><span style="width:8px;height:8px;border-radius:2px;background:#2563EB;display:inline-block;"></span> Kerja</span>
+            <span class="d-inline-flex align-items-center gap-1 text-muted"><span style="width:8px;height:8px;border-radius:2px;background:#10B981;display:inline-block;"></span> Kesehatan</span>
+            <span class="d-inline-flex align-items-center gap-1 text-muted"><span style="width:8px;height:8px;border-radius:2px;background:#F59E0B;display:inline-block;"></span> Pribadi</span>
+            <?php if ($selectedDate !== ''): ?>
+                <a href="?week=<?= urlencode($weekAnchor) ?>&mode=<?= urlencode($modeFilter) ?>#agendaPanel" class="text-decoration-none fw-bold text-primary">
+                    Reset Filter Tanggal
+                </a>
+            <?php else: ?>
+                <span class="text-muted">Klik slot jam untuk isi jadwal / tanggal untuk filter</span>
+            <?php endif; ?>
         </div>
     </div>
 
-    <!-- Col Right: Form Tambah Jadwal (Fleksibel vs Rutinitas) -->
-    <div class="col-lg-5">
+    <div class="week-grid-scroll">
+        <table class="week-grid-table">
+            <thead>
+                <tr>
+                    <th class="time-col" style="border-bottom: 1px solid #E5E7EB;">WIB</th>
+                    <?php foreach ($weekDays as $wd): ?>
+                        <th class="day-col-head">
+                            <a href="?week=<?= urlencode($weekAnchor) ?>&date=<?= urlencode($wd['date']) ?>&mode=<?= urlencode($modeFilter) ?>#agendaPanel" class="week-day-link">
+                                <span class="week-day-name"><?= $wd['dayShort'] ?></span>
+                                <span class="week-day-num <?= $wd['isToday'] ? 'is-today' : ($wd['isSelected'] ? 'is-selected' : '') ?>">
+                                    <?= $wd['dayNum'] ?>
+                                </span>
+                            </a>
+                        </th>
+                    <?php endforeach; ?>
+                </tr>
+            </thead>
+            <tbody>
+                <?php for ($hr = $minHour; $hr <= $maxHour; $hr++):
+                    $hrLabel = sprintf('%02d:00', $hr);
+                ?>
+                    <tr>
+                        <td class="time-col"><?= $hrLabel ?></td>
+                        <?php foreach ($weekDays as $wd):
+                            $events = $weekGridEvents[$wd['date']][$hr] ?? [];
+                        ?>
+                            <td class="slot-cell <?= $wd['isToday'] ? 'is-today-col' : '' ?>"
+                                onclick="prefillSlot('<?= $wd['date'] ?>', '<?= $hrLabel ?>')">
+                                <?php foreach ($events as $ev):
+                                    $catClass = 'cat-' . ($ev['category'] ?? 'personal');
+                                    $doneClass = ($ev['activity_status'] ?? 'pending') === 'done' ? 'is-done' : '';
+                                    $clickJs = ($ev['type'] === 'reminder')
+                                        ? "event.stopPropagation(); openModalIfExists('previewModal{$ev['id']}')"
+                                        : "event.stopPropagation(); switchPanelTab('routines'); openModalIfExists('editRoutineModal{$ev['id']}')";
+                                ?>
+                                    <button type="button"
+                                            class="cal-event-pill <?= $catClass ?> <?= $doneClass ?>"
+                                            onclick="<?= $clickJs ?>"
+                                            title="<?= htmlspecialchars($ev['title']) ?> (<?= $ev['time'] ?> WIB)">
+                                        <span class="cal-event-title"><?= htmlspecialchars($ev['title']) ?></span>
+                                        <span class="cal-event-time"><?= htmlspecialchars($ev['time']) ?> WIB<?= $ev['schedule_mode'] === 'routine' ? ' &middot; Rutin' : '' ?></span>
+                                    </button>
+                                <?php endforeach; ?>
+                            </td>
+                        <?php endforeach; ?>
+                    </tr>
+                <?php endfor; ?>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- Bottom 2-Column Row: Buat Jadwal Baru (Left) & Timeline/Rutinitas (Right) -->
+<div class="row g-4">
+    <!-- Left Column: Buat Jadwal Baru -->
+    <div class="col-lg-5 col-xl-4">
         <div class="oripio-card h-100">
             <div class="d-flex justify-content-between align-items-center mb-3">
                 <div class="d-flex align-items-center gap-2">
@@ -716,7 +889,7 @@ $filteredReminders = array_values(array_filter($allReminders, static function (a
 
                 <div class="mb-3">
                     <label class="form-label small fw-bold text-muted">Pesan Agenda / Aktivitas</label>
-                    <textarea name="task" class="form-control rounded-4 p-3 small" rows="2" placeholder="Contoh: Rapat evaluasi bulanan jam 14:00..." required></textarea>
+                    <textarea name="task" id="flexTaskInput" class="form-control rounded-4 p-3 small" rows="2" placeholder="Contoh: Rapat evaluasi bulanan jam 14:00..." required></textarea>
                 </div>
 
                 <div class="mb-4">
@@ -751,7 +924,7 @@ $filteredReminders = array_values(array_filter($allReminders, static function (a
                 <div class="row g-2 mb-3">
                     <div class="col-6">
                         <label class="form-label small fw-bold text-muted">Jam Trigger (WIB)</label>
-                        <input type="time" name="trigger_time" class="form-control rounded-pill px-3 py-2 small font-monospace" value="07:00" required>
+                        <input type="time" name="trigger_time" id="routineTimeInput" class="form-control rounded-pill px-3 py-2 small font-monospace" value="07:00" required>
                     </div>
                     <div class="col-6">
                         <label class="form-label small fw-bold text-muted">Kategori</label>
@@ -795,34 +968,34 @@ $filteredReminders = array_values(array_filter($allReminders, static function (a
             </form>
         </div>
     </div>
-</div>
 
-<!-- Lower Panel: Unified Tabs (Agenda Harian vs Master Rutinitas) -->
-<div class="oripio-card" id="agendaPanel">
-    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-3">
-        <div class="d-flex align-items-center gap-2 flex-wrap">
-            <button type="button" class="nav-tab-clean <?= $activeTab === 'agenda' ? 'active' : '' ?>" id="tabBtnAgenda" onclick="switchPanelTab('agenda')">
-                Timeline & Agenda <?= $selectedDate !== '' ? '(' . date('d M', strtotime($selectedDate)) . ')' : '' ?>
-            </button>
-            <button type="button" class="nav-tab-clean <?= $activeTab === 'routines' ? 'active' : '' ?>" id="tabBtnRoutines" onclick="switchPanelTab('routines')">
-                Master Rutinitas (<?= count($allRoutines) ?>)
-            </button>
-        </div>
+    <!-- Right Column: Timeline & Agenda + Master Rutinitas -->
+    <div class="col-lg-7 col-xl-8">
+        <div class="oripio-card h-100" id="agendaPanel">
+            <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-3">
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <button type="button" class="nav-tab-clean <?= $activeTab === 'agenda' ? 'active' : '' ?>" id="tabBtnAgenda" onclick="switchPanelTab('agenda')">
+                        Timeline & Agenda <?= $selectedDate !== '' ? '(' . date('d M', strtotime($selectedDate)) . ')' : '' ?>
+                    </button>
+                    <button type="button" class="nav-tab-clean <?= $activeTab === 'routines' ? 'active' : '' ?>" id="tabBtnRoutines" onclick="switchPanelTab('routines')">
+                        Master Rutinitas (<?= count($allRoutines) ?>)
+                    </button>
+                </div>
 
-        <div class="d-flex align-items-center gap-2 flex-wrap" id="agendaFilters">
-            <?php
-            $modes = ['all' => 'Semua', 'routine' => 'Rutinitas', 'fixed' => 'Request', 'floating' => 'To-Do'];
-            foreach ($modes as $mKey => $mLabel):
-                $isActiveMode = ($modeFilter === $mKey);
-            ?>
-                <a href="?month=<?= urlencode($selectedMonth) ?>&date=<?= urlencode($selectedDate) ?>&mode=<?= $mKey ?>#agendaPanel"
-                   class="btn btn-sm rounded-pill px-3 fw-semibold <?= $isActiveMode ? 'btn-primary' : 'btn-light border text-muted' ?>"
-                   style="font-size: 0.76rem;">
-                    <?= $mLabel ?>
-                </a>
-            <?php endforeach; ?>
-        </div>
-    </div>
+                <div class="d-flex align-items-center gap-2 flex-wrap" id="agendaFilters">
+                    <?php
+                    $modes = ['all' => 'Semua', 'routine' => 'Rutinitas', 'fixed' => 'Request', 'floating' => 'To-Do'];
+                    foreach ($modes as $mKey => $mLabel):
+                        $isActiveMode = ($modeFilter === $mKey);
+                    ?>
+                        <a href="?week=<?= urlencode($weekAnchor) ?>&date=<?= urlencode($selectedDate) ?>&mode=<?= $mKey ?>#agendaPanel"
+                           class="btn btn-sm rounded-pill px-3 fw-semibold <?= $isActiveMode ? 'btn-primary' : 'btn-light border text-muted' ?>"
+                           style="font-size: 0.76rem;">
+                            <?= $mLabel ?>
+                        </a>
+                    <?php endforeach; ?>
+                </div>
+            </div>
 
     <!-- Tab 1: Agenda & Activity Table -->
     <div id="panelAgenda" style="<?= $activeTab === 'agenda' ? '' : 'display:none;' ?>">
@@ -1045,6 +1218,7 @@ $filteredReminders = array_values(array_filter($allReminders, static function (a
                 </tbody>
             </table>
         </div>
+    </div>
     </div>
 </div>
 
@@ -1316,6 +1490,29 @@ function switchPanelTab(tab) {
         filters.style.display = 'flex';
         btnRoutines.classList.remove('active');
         btnAgenda.classList.add('active');
+    }
+}
+
+function prefillSlot(dateYmd, hourLabel) {
+    const dueInput = document.getElementById('flexDueInput');
+    const routineTime = document.getElementById('routineTimeInput');
+    if (dueInput) {
+        dueInput.value = dateYmd + 'T' + hourLabel;
+    }
+    if (routineTime) {
+        routineTime.value = hourLabel;
+    }
+    const taskInput = document.getElementById('flexTaskInput');
+    if (taskInput) {
+        taskInput.focus();
+    }
+}
+
+function openModalIfExists(modalId) {
+    const el = document.getElementById(modalId);
+    if (el && window.bootstrap) {
+        const instance = bootstrap.Modal.getOrCreateInstance(el);
+        instance.show();
     }
 }
 </script>

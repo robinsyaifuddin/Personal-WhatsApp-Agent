@@ -304,10 +304,16 @@ class AgentCore
      */
     private function hasReminderIntent(string $input): bool
     {
-        $lower = strtolower($input);
-        $keywords = ['ingatkan', 'ingetin', 'pengingat', 'reminder', 'remind me', 'jadwalkan', 'ingatkan saya', 'buatin pengingat', 'buat pengingat', 'set pengingat', 'ingetin jam', 'ingatkan jam'];
+        $lower = strtolower(trim($input));
+
+        // Abaikan ucapan terima kasih / konfirmasi atas pengingat yang baru saja dikirim
+        if (preg_match('/\b(makasih|terima\s*kasih|thanks|thx|tq|udh\s+inget|sudah\s+inget)\b/i', $lower)) {
+            return false;
+        }
+
+        $keywords = ['ingatkan', 'ingetin', 'pengingat', 'reminder', 'remind me', 'jadwalkan', 'buatin pengingat', 'buat pengingat', 'set pengingat'];
         foreach ($keywords as $kw) {
-            if (str_contains($lower, $kw)) {
+            if (preg_match('/\b' . preg_quote($kw, '/') . '\b/i', $lower)) {
                 return true;
             }
         }

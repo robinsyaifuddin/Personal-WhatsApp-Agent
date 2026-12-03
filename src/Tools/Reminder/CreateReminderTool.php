@@ -123,6 +123,27 @@ class CreateReminderTool implements ToolInterface
         $formattedDueTime = date('Y-m-d H:i:s', $timestamp);
 
         try {
+            // Cegah duplikasi jika ada jadwal aktif dengan task & due_time yang sama persis
+            $existingOnDate = $this->reminderRepository->getRemindersByDate((int) $user['id'], date('Y-m-d', $timestamp));
+            foreach ($existingOnDate as $ex) {
+                if (strcasecmp(trim((string) $ex['task']), $task) === 0 && $ex['due_time'] === $formattedDueTime) {
+                    return [
+                        'success' => true,
+                        'result' => [
+                            'reminder_id' => (int) $ex['id'],
+                            'task' => $ex['task'],
+                            'due_time' => $ex['due_time'],
+                            'schedule_mode' => $ex['schedule_mode'] ?? $scheduleMode,
+                            'category' => $ex['category'] ?? $category,
+                            'status' => $ex['status'],
+                            'duplicate_prevented' => true,
+                            'message' => "Jadwal '{$task}' untuk {$formattedDueTime} sudah tercatat sebelumnya.",
+                        ],
+                        'error' => null,
+                    ];
+                }
+            }
+
             $conflicts = ($scheduleMode === 'fixed')
                 ? $this->reminderRepository->findConflicts((int) $user['id'], $formattedDueTime, 30)
                 : [];
