@@ -224,29 +224,10 @@ try {
         $agentConfig['max_tokens'] = (int) $dynamicSettings['max_tokens'];
     }
 
-    if (!empty($dynamicSettings['primary_provider'])) {
-        $llmConfig['primary_provider'] = $dynamicSettings['primary_provider'];
-    }
-    if (!empty($dynamicSettings['backup_provider'])) {
-        $llmConfig['backup_provider'] = $dynamicSettings['backup_provider'];
-    }
-    if (!empty($dynamicSettings['groq_api_key']) && str_starts_with(trim($dynamicSettings['groq_api_key']), 'gsk_')) {
-        $llmConfig['groq']['api_key'] = trim($dynamicSettings['groq_api_key']);
-    }
-    if (!empty($dynamicSettings['gemini_api_key']) && (str_starts_with(trim($dynamicSettings['gemini_api_key']), 'AIzaSy') || str_starts_with(trim($dynamicSettings['gemini_api_key']), 'AIza'))) {
-        $llmConfig['gemini']['api_key'] = trim($dynamicSettings['gemini_api_key']);
-    }
-    if (!empty($dynamicSettings['openai_api_key']) && str_starts_with(trim($dynamicSettings['openai_api_key']), 'sk-')) {
-        $llmConfig['openai']['api_key'] = trim($dynamicSettings['openai_api_key']);
-    }
-    if (!empty($dynamicSettings['deepseek_api_key']) && str_starts_with(trim($dynamicSettings['deepseek_api_key']), 'sk-')) {
-        $llmConfig['deepseek']['api_key'] = trim($dynamicSettings['deepseek_api_key']);
-    }
+    $llmProvider = LLMProviderFactory::createWithSettings($llmConfig, $dynamicSettings);
 
     $memoryManager = new MemoryManager($db);
     $memoryManager->setWhatsAppAdapter($whatsappAdapter);
-
-    $llmProvider = LLMProviderFactory::create($llmConfig);
     $agent = new AgentCore($llmProvider, $agentConfig);
     $memoryManager->setAgent($agent);
 
@@ -319,7 +300,7 @@ try {
     // 6. Pasif Check & Dispatch Proactive Reminders yang Jatuh Tempo
     try {
         $reminderRepo = new ReminderRepository($db);
-        $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter);
+        $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter, null, $llmProvider, $db);
         $reminderEngine->processDueReminders(10);
     } catch (\Throwable $eRem) {
         file_put_contents($logFile, "[" . date('Y-m-d H:i:s') . "] REMINDER WARNING: " . $eRem->getMessage() . PHP_EOL, FILE_APPEND);

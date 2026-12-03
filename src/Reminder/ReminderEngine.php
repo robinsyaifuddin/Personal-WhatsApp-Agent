@@ -3,34 +3,53 @@
 namespace ROBSCORS\Reminder;
 
 use ROBSCORS\Agent\Logger;
+use ROBSCORS\LLM\LLMProviderInterface;
+use ROBSCORS\Memory\ConversationRepository;
+use ROBSCORS\Memory\DatabaseConnection;
+use ROBSCORS\Memory\MemoryRepository;
+use ROBSCORS\Memory\SettingsRepository;
 use ROBSCORS\WhatsApp\WhatsAppAdapterInterface;
 
 /**
  * Reminder Engine & Proactive Agent Scheduler
- * Mengambil pengingat jatuh tempo (due) dan mengirimkan pesan WhatsApp proaktif secara idempoten.
+ * Mengambil pengingat jatuh tempo (due) dan mengirimkan pesan WhatsApp proaktif
+ * dengan bahasa dinamis, natural, dan sadar konteks.
  */
 class ReminderEngine
 {
     private ReminderRepository $reminderRepository;
     private ?WhatsAppAdapterInterface $whatsappAdapter;
     private ?Logger $logger;
+    private ?LLMProviderInterface $llmProvider;
+    private ?DatabaseConnection $db;
 
     public function __construct(
         ReminderRepository $reminderRepository,
         ?WhatsAppAdapterInterface $whatsappAdapter = null,
-        ?Logger $logger = null
+        ?Logger $logger = null,
+        ?LLMProviderInterface $llmProvider = null,
+        ?DatabaseConnection $db = null
     ) {
         $this->reminderRepository = $reminderRepository;
         $this->whatsappAdapter = $whatsappAdapter;
         $this->logger = $logger;
+        $this->llmProvider = $llmProvider;
+        $this->db = $db;
     }
 
-    /**
-     * Set WhatsApp Adapter instance
-     */
     public function setWhatsAppAdapter(WhatsAppAdapterInterface $whatsappAdapter): void
     {
         $this->whatsappAdapter = $whatsappAdapter;
+    }
+
+    public function setLLMProvider(?LLMProviderInterface $llmProvider): void
+    {
+        $this->llmProvider = $llmProvider;
+    }
+
+    public function setDatabase(?DatabaseConnection $db): void
+    {
+        $this->db = $db;
     }
 
     /**
@@ -52,7 +71,6 @@ class ReminderEngine
             $reminderId = (int) $reminder['id'];
 
             // Garansi Idempotency: Atomic Update status dari 'scheduled' -> 'sent'
-            // Jika rowCount === 0, berarti sudah diproses oleh thread Cron lain.
             $claimed = $this->reminderRepository->markAsSentAtomic($reminderId);
             if (!$claimed) {
                 $skipped++;
@@ -61,17 +79,21 @@ class ReminderEngine
             }
 
             try {
+                $userId = (int) ($reminder['user_id'] ?? 0);
                 $userName = !empty($reminder['user_name']) ? $reminder['user_name'] : 'User';
                 $task = $reminder['task'];
                 $phoneNumber = $reminder['phone_number'];
 
-                // Format pesan proaktif WhatsApp yang hangat dan natural khas Reta
-                $messageText = "Haiii, Reta mau nemenin ingetin jadwal kamu nih: *{$task}* (jam {$reminder['due_time']} WIB). Semoga lancar yaa!";
+                $messageText = $this->generateDynamicReminderMessage($reminder);
 
                 $sendResult = null;
                 if ($this->whatsappAdapter !== null) {
-                    // Send proactive WhatsApp message directly to user's phone
                     $sendResult = $this->whatsappAdapter->sendMessage($phoneNumber, $messageText);
+                }
+
+                // Simpan pengingat yang terkirim ke riwayat percakapan agar bot ingat konteksnya saat user membalas
+                if ($this->db !== null && $userId > 0 && ($sendResult === null || !empty($sendResult['success']))) {
+                    $this->saveReminderToConversationHistory($userId, $messageText);
                 }
 
                 $this->logger?->info("Proactive reminder #{$reminderId} dispatched to {$phoneNumber}", [
@@ -108,5 +130,170 @@ class ReminderEngine
             'failed' => $failed,
             'details' => $details,
         ];
+    }
+
+    /**
+     * Buat pesan pengingat yang natural, kontekstual, dan fleksibel sesuai kondisi user & waktu saat ini
+     */
+    public function generateDynamicReminderMessage(array $reminder): string
+    {
+        $task = trim((string) ($reminder['task'] ?? ''));
+        $dueTime = (string) ($reminder['due_time'] ?? '');
+        $userId = (int) ($reminder['user_id'] ?? 0);
+        $userName = trim((string) ($reminder['user_name'] ?? ''));
+
+        $personaInstruction = "Kamu adalah Reta, sahabat dekat yang hangat, santai, peka emosi, dan natural seperti chat WhatsApp sehari-hari.";
+        $temperature = 0.85;
+        $memoriesText = '';
+        $recentChatText = '';
+
+        if ($this->db !== null) {
+            try {
+                $settingsRepo = new SettingsRepository($this->db);
+                $dynSettings = $settingsRepo->getAll(1);
+                if (!empty($dynSettings['system_instruction'])) {
+                    $personaInstruction = $dynSettings['system_instruction'];
+                }
+                if (!empty($dynSettings['temperature'])) {
+                    $temperature = max(0.5, min(1.0, (float) $dynSettings['temperature']));
+                }
+
+                if ($userId > 0) {
+                    $memRepo = new MemoryRepository($this->db);
+                    $memories = array_slice($memRepo->getMemoriesByUserId($userId), 0, 8);
+                    if (!empty($memories)) {
+                        $memLines = array_map(fn($m) => '- ' . $m['content'], $memories);
+                        $memoriesText = implode("\n", $memLines);
+                    }
+
+                    $convRepo = new ConversationRepository($this->db);
+                    $activeConv = $convRepo->getActiveConversation($userId);
+                    if ($activeConv) {
+                        $history = $convRepo->getConversationHistory((int) $activeConv['id']);
+                        $recent = array_slice($history, -6);
+                        if (!empty($recent)) {
+                            $chatLines = [];
+                            foreach ($recent as $msg) {
+                                $who = ($msg['role'] === 'assistant') ? 'Reta' : ($userName ?: 'User');
+                                $chatLines[] = "{$who}: " . mb_substr(trim((string) $msg['content']), 0, 140);
+                            }
+                            $recentChatText = implode("\n", $chatLines);
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Abaikan error konteks opsional agar pengiriman pengingat tetap jalan
+            }
+        }
+
+        if ($this->llmProvider !== null && $this->llmProvider->isReady()) {
+            try {
+                $tzWib = new \DateTimeZone('Asia/Jakarta');
+                $nowDt = new \DateTimeImmutable('now', $tzWib);
+                $nowWib = $nowDt->format('Y-m-d H:i');
+                $hour = (int) $nowDt->format('G');
+                $timeSlot = $this->getTimeOfDayLabel($hour);
+                $dueClock = $dueTime ? (new \DateTimeImmutable($dueTime, $tzWib))->format('H:i') : $nowDt->format('H:i');
+
+                $systemPrompt = $personaInstruction
+                    . "\n\n[TUGAS PROAKTIF PENGINGAT WHATSAPP]:"
+                    . "\nSekarang waktunya kamu ngechat duluan untuk mengingatkan jadwal/agenda user secara natural, luwes, dan sesuai kondisi."
+                    . "\nATURAN WAJIB:"
+                    . "\n1. Bahasa santai, akrab, mengalir seperti chat WA asli dari orang terdekat (bukan template bot, bukan format kaku seperti 'Haiii, Reta mau nemenin ingetin jadwal kamu nih: ... (jam YYYY-MM-DD HH:MM:SS WIB)')."
+                    . "\n2. Sesuaikan nada dengan waktu sekarang ({$timeSlot}, jam {$nowWib} WIB) dan konteks obrolan terakhir."
+                    . "\n3. Jangan tulis tanggal/detik teknis YYYY-MM-DD HH:MM:SS secara mentah; cukup sebutkan waktunya secara natural jika relevan (misal 'udah jam {$dueClock}' atau 'sekarang')."
+                    . "\n4. Pastikan inti pengingat ('{$task}') tersampaikan jelas dalam 1-2 kalimat singkat yang enak dibaca. Tanpa tag <think>, tanpa tanda kutip pembungkus, tanpa markdown berlebihan.";
+
+                if ($memoriesText !== '') {
+                    $systemPrompt .= "\n\n[FAKTA & KEBIASAAN USER]:\n{$memoriesText}";
+                }
+
+                $userPrompt = "Nama kontak user: " . ($userName ?: 'kamu')
+                    . "\nWaktu saat ini: {$nowWib} WIB ({$timeSlot})"
+                    . "\nAgenda yang harus diingatkan sekarang: {$task}"
+                    . ($dueTime !== '' ? "\nJadwal tersimpan: {$dueTime}" : '');
+
+                if ($recentChatText !== '') {
+                    $userPrompt .= "\n\nKonteks obrolan terakhir:\n{$recentChatText}";
+                }
+
+                $userPrompt .= "\n\nTulis pesan WhatsApp pengingatnya sekarang secara langsung dan natural:";
+
+                $res = $this->llmProvider->chat([
+                    ['role' => 'system', 'content' => $systemPrompt],
+                    ['role' => 'user', 'content' => $userPrompt],
+                ], [
+                    'temperature' => $temperature,
+                    'max_output_tokens' => 800,
+                ]);
+
+                $generated = $this->cleanGeneratedText((string) ($res['content'] ?? ''));
+                if ($generated !== '' && mb_strlen($generated) >= 8) {
+                    return $generated;
+                }
+            } catch (\Throwable $e) {
+                $this->logger?->warning("Dynamic reminder LLM fallback triggered: " . $e->getMessage());
+            }
+        }
+
+        return $this->buildNaturalFallbackMessage($task, $userName);
+    }
+
+    private function getTimeOfDayLabel(int $hour): string
+    {
+        if ($hour >= 4 && $hour < 10) {
+            return 'pagi';
+        }
+        if ($hour >= 10 && $hour < 15) {
+            return 'siang';
+        }
+        if ($hour >= 15 && $hour < 18) {
+            return 'sore';
+        }
+        if ($hour >= 18 && $hour < 23) {
+            return 'malam';
+        }
+        return 'tengah malam / dini hari';
+    }
+
+    private function cleanGeneratedText(string $text): string
+    {
+        if (str_contains($text, '</think>')) {
+            $parts = explode('</think>', $text);
+            $text = end($parts);
+        }
+        $text = preg_replace('/<think>[\s\S]*?<\/think>/i', '', $text);
+        $text = preg_replace('/<\/?think>/i', '', $text);
+        $text = trim($text);
+        $text = trim($text, "\"'");
+        $text = preg_replace("/\n{3,}/", "\n\n", $text);
+        return trim($text);
+    }
+
+    private function buildNaturalFallbackMessage(string $task, string $userName): string
+    {
+        $hour = (int) (new \DateTimeImmutable('now', new \DateTimeZone('Asia/Jakarta')))->format('G');
+        $slot = $this->getTimeOfDayLabel($hour);
+        $callName = ($userName !== '' && strtolower($userName) !== 'user') ? $userName : 'kamu';
+
+        $templates = [
+            "eh {$callName}, udah waktunya {$task} nih, jangan sampe kelewat ya",
+            "halo {$callName}, sekadar ngingetin {$slot} ini ada agenda {$task}, semangat ya",
+            "{$callName}, waktunya {$task} nih, yuk disiapin pelan-pelan biar lancar",
+        ];
+
+        return $templates[array_rand($templates)];
+    }
+
+    private function saveReminderToConversationHistory(int $userId, string $messageText): void
+    {
+        try {
+            $convRepo = new ConversationRepository($this->db);
+            $conv = $convRepo->getActiveConversation($userId);
+            $convId = $conv ? (int) $conv['id'] : $convRepo->createConversation($userId);
+            $convRepo->saveMessage($convId, 'assistant', $messageText);
+        } catch (\Throwable $e) {
+            // Jangan gagalkan pengiriman reminder hanya karena logging riwayat
+        }
     }
 }

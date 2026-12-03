@@ -10,6 +10,7 @@ date_default_timezone_set('Asia/Jakarta');
 
 require_once __DIR__ . '/../vendor/autoload.php';
 
+use ROBSCORS\LLM\LLMProviderFactory;
 use ROBSCORS\Memory\DatabaseConnection;
 use ROBSCORS\Memory\SettingsRepository;
 use ROBSCORS\Reminder\ReminderRepository;
@@ -31,6 +32,7 @@ $timestamp = date('Y-m-d H:i:s');
 try {
     $dbConfig = require __DIR__ . '/../config/database.php';
     $agentConfig = require __DIR__ . '/../config/agent.php';
+    $llmConfig = require __DIR__ . '/../config/llm.php';
     $waConfig = require __DIR__ . '/../config/whatsapp.php';
 
     $db = new DatabaseConnection($dbConfig);
@@ -44,6 +46,13 @@ try {
         $whatsappAdapter->setAllowedPhones($quotaGuard->getAllowedNumbers(), $quotaGuard->isStrict());
     }
 
+    $llmProvider = null;
+    try {
+        $llmProvider = LLMProviderFactory::createWithSettings($llmConfig, $dynamicSettings);
+    } catch (\Throwable $eLlm) {
+        $llmProvider = null;
+    }
+
     $logger = null;
     if ($agentConfig['logging']['enabled'] ?? false) {
         $logger = new Logger(
@@ -52,7 +61,7 @@ try {
         );
     }
 
-    $engine = new ReminderEngine($reminderRepo, $whatsappAdapter, $logger);
+    $engine = new ReminderEngine($reminderRepo, $whatsappAdapter, $logger, $llmProvider, $db);
     $result = $engine->processDueReminders(50);
 
     $duration = round((microtime(true) - $startTime) * 1000, 2);

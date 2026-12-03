@@ -76,7 +76,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     } elseif ($action === 'trigger_due') {
         try {
-            $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter);
+            $llmConfig = require __DIR__ . '/../../config/llm.php';
+            $dynSettings = (new \ROBSCORS\Memory\SettingsRepository($db))->getAll(1);
+            $llmProvider = null;
+            try {
+                $llmProvider = \ROBSCORS\LLM\LLMProviderFactory::createWithSettings($llmConfig, $dynSettings);
+            } catch (\Throwable $eLlm) {
+                $llmProvider = null;
+            }
+            $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter, null, $llmProvider, $db);
             $res = $reminderEngine->processDueReminders(50);
             $alertMessage = "Proses Selesai: {$res['total_found']} agenda jatuh tempo, {$res['processed']} terkirim ke WhatsApp.";
             $alertType = "success";
@@ -116,7 +124,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $task = trim($_POST['task'] ?? '');
 
         if ($remId > 0 && $phone && $task) {
-            $msg = "⏰ *PENGINGAT WHATSAPP (ROBSCORS AI)*\n\n📌 *Agenda:* {$task}\n⏰ *Waktu:* " . date('d M Y, H:i') . " WIB\n\n_Semoga harimu produktif!_";
+            $llmConfig = require __DIR__ . '/../../config/llm.php';
+            $dynSettings = (new \ROBSCORS\Memory\SettingsRepository($db))->getAll(1);
+            $llmProvider = null;
+            try {
+                $llmProvider = \ROBSCORS\LLM\LLMProviderFactory::createWithSettings($llmConfig, $dynSettings);
+            } catch (\Throwable $eLlm) {
+                $llmProvider = null;
+            }
+            $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter, null, $llmProvider, $db);
+            $msg = $reminderEngine->generateDynamicReminderMessage([
+                'id' => $remId,
+                'user_id' => (int)($_POST['user_id'] ?? 0),
+                'task' => $task,
+                'due_time' => date('Y-m-d H:i:s'),
+                'user_name' => '',
+            ]);
             $res = $whatsappAdapter->sendMessage($phone, $msg);
             if ($res['success']) {
                 $reminderRepo->markAsSentAtomic($remId);

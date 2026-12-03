@@ -98,6 +98,33 @@ class LLMProviderFactory
     }
 
     /**
+     * Buat LLM Provider instance dengan menerapkan override dari dynamic settings database
+     */
+    public static function createWithSettings(array $llmConfig, array $dynamicSettings): LLMProviderInterface
+    {
+        if (!empty($dynamicSettings['primary_provider'])) {
+            $llmConfig['primary_provider'] = $dynamicSettings['primary_provider'];
+        }
+        if (!empty($dynamicSettings['backup_provider'])) {
+            $llmConfig['backup_provider'] = $dynamicSettings['backup_provider'];
+        }
+        if (!empty($dynamicSettings['groq_api_key']) && str_starts_with(trim($dynamicSettings['groq_api_key']), 'gsk_')) {
+            $llmConfig['groq']['api_key'] = trim($dynamicSettings['groq_api_key']);
+        }
+        if (!empty($dynamicSettings['gemini_api_key']) && (str_starts_with(trim($dynamicSettings['gemini_api_key']), 'AIzaSy') || str_starts_with(trim($dynamicSettings['gemini_api_key']), 'AIza'))) {
+            $llmConfig['gemini']['api_key'] = trim($dynamicSettings['gemini_api_key']);
+        }
+        if (!empty($dynamicSettings['openai_api_key']) && str_starts_with(trim($dynamicSettings['openai_api_key']), 'sk-')) {
+            $llmConfig['openai']['api_key'] = trim($dynamicSettings['openai_api_key']);
+        }
+        if (!empty($dynamicSettings['deepseek_api_key']) && str_starts_with(trim($dynamicSettings['deepseek_api_key']), 'sk-')) {
+            $llmConfig['deepseek']['api_key'] = trim($dynamicSettings['deepseek_api_key']);
+        }
+
+        return self::create($llmConfig);
+    }
+
+    /**
      * Buat LLM Provider instance dari file konfigurasi
      */
     public static function createFromConfig(string $configPath): LLMProviderInterface
