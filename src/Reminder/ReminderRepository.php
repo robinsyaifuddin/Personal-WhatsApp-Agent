@@ -90,7 +90,6 @@ class ReminderRepository
             $stmt->bindValue(':status', $status, PDO::PARAM_STR);
             $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
         } else {
-            $stmt->prepare("SELECT 1");
             $stmt = $pdo->prepare("
                 SELECT * FROM reminders
                 WHERE user_id = :user_id AND tenant_id = :tenant_id
