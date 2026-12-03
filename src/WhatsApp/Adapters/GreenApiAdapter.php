@@ -160,7 +160,22 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
             return null;
         }
 
-        $phoneNumber = $this->formatPhoneNumberFromChatId($rawChatId);
+        // Jika chatId memakai format @lid (WhatsApp Privacy LID Mode), coba resolve ke nomor HP asli
+        $resolvedPhone = null;
+        if (str_contains($rawChatId, '@lid')) {
+            $senderAlt = $senderData['sender'] ?? '';
+            if (!empty($senderAlt) && str_contains($senderAlt, '@c.us')) {
+                $resolvedPhone = $this->formatPhoneNumberFromChatId($senderAlt);
+            } elseif ($this->isReady()) {
+                $contactInfo = $this->getContactInfo($rawChatId);
+                $rawPhone = $contactInfo['data']['phoneNumber'] ?? '';
+                if (!empty($rawPhone)) {
+                    $resolvedPhone = $this->formatPhoneNumberFromChatId($rawPhone);
+                }
+            }
+        }
+
+        $phoneNumber = $resolvedPhone ?: $this->formatPhoneNumberFromChatId($rawChatId);
         $userName = $senderData['senderName'] ?? null;
         $timestamp = isset($payload['timestamp']) ? date('Y-m-d H:i:s', $payload['timestamp']) : date('Y-m-d H:i:s');
         $idMessage = $payload['idMessage'] ?? null;
@@ -168,6 +183,7 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
         return [
             'message_id' => $idMessage,
             'phone_number' => $phoneNumber,
+            'chat_id' => $rawChatId,
             'message' => $textMessage,
             'user_name' => $userName,
             'image_url' => $imageUrl,
@@ -649,8 +665,8 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
             $ch = curl_init();
             curl_setopt($ch, CURLOPT_URL, $url);
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 6);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 15);
             if ($method === 'POST') {
                 curl_setopt($ch, CURLOPT_POST, true);
                 curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
@@ -685,8 +701,8 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
             $ch = curl_init();
             curl_setopt($ch, CURLOPT_URL, $url);
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 6);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 15);
 
             if ($method === 'POST') {
                 curl_setopt($ch, CURLOPT_POST, true);

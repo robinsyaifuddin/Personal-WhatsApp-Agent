@@ -67,6 +67,15 @@ try {
     $waConfig = require __DIR__ . '/../config/whatsapp.php';
     $whatsappAdapter = WhatsAppAdapterFactory::create($waConfig);
 
+    // Deteksi khusus webhook quotaExceeded dari Green-API agar tercatat jelas di log
+    if (($payload['typeWebhook'] ?? '') === 'quotaExceeded') {
+        $quotaDesc = $payload['quotaData']['description'] ?? 'Monthly quota exceeded';
+        file_put_contents($logFile, "[" . date('Y-m-d H:i:s') . "] GREEN-API QUOTA EXCEEDED: {$quotaDesc}" . PHP_EOL . PHP_EOL, FILE_APPEND);
+        http_response_code(200);
+        echo json_encode(['status' => 'ignored', 'reason' => 'Green-API quotaExceeded: ' . $quotaDesc]);
+        exit;
+    }
+
     // 2. Parse inbound webhook payload
     $inboundMessage = $whatsappAdapter->parseInboundWebhook($payload);
     if ($inboundMessage === null) {
@@ -116,8 +125,9 @@ try {
     $dynamicSettings = $settingsRepo->getAll(1);
     $enableWhitelist = ($dynamicSettings['enable_user_whitelist'] ?? '1') !== '0' && ($dynamicSettings['enable_user_whitelist'] ?? 'true') !== 'false';
 
+    $normalizedSenderPhone = \ROBSCORS\Memory\UserRepository::normalizePhoneNumber($phoneNumber);
+
     if ($enableWhitelist) {
-        $normalizedSenderPhone = \ROBSCORS\Memory\UserRepository::normalizePhoneNumber($phoneNumber);
         $cleanPhoneDigits = preg_replace('/[^\d]/', '', $phoneNumber);
 
         $stmtAuthCheck = $pdo->prepare("
