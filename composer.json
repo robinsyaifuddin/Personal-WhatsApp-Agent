@@ -1,0 +1,18 @@
+{
+    "name": "robscors/whatsapp-agent",
+    "description": "ROBSCORS AI WhatsApp Agent - Personal AI Assistant via WhatsApp",
+    "type": "project",
+    "require": {
+        "php": ">=8.2"
+    },
+    "autoload": {
+        "psr-4": {
+            "ROBSCORS\\": "src/"
+        }
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "preferred-install": "dist",
+        "sort-packages": true
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "wa-agent",
+  "version": "2.5.0",
+  "description": "ROBSCORS AI - WhatsApp Agent Dashboard",
+  "main": "index.php",
+  "scripts": {
+    "dev": "php -S localhost:8000",
+    "start": "php -S localhost:8000",
+    "build": "php make_zip.php"
+  },
+  "keywords": [],
+  "author": "ROBSCORS AI",
+  "license": "ISC"
+}

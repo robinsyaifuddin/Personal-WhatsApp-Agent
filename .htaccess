@@ -1,0 +1,9 @@
+# ROBSCORS AI Agent - Apache Configuration
+DirectoryIndex index.php public/admin/login.php
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    
+    # Blokir akses publik ke folder & file sensitif
+    RewriteRule ^(\.env|config|logs|src|database|docs|tests|scripts|\.git|\.github) - [F,L]
+</IfModule>

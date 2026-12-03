@@ -1,0 +1,91 @@
+<?php
+
+/**
+ * ROBSCORS AI WhatsApp Agent - Web & CLI Cron Reminder Processor
+ * Script otomatis untuk memeriksa dan mengirimkan pengingat (reminders) jatuh tempo via WhatsApp.
+ * Dapat dipanggil via CLI (Crontab) atau HTTP GET (Web Cron / Browser).
+ */
+
+date_default_timezone_set('Asia/Jakarta');
+
+require_once __DIR__ . '/../vendor/autoload.php';
+
+use ROBSCORS\Memory\DatabaseConnection;
+use ROBSCORS\Reminder\ReminderRepository;
+use ROBSCORS\Reminder\ReminderEngine;
+use ROBSCORS\WhatsApp\WhatsAppAdapterFactory;
+use ROBSCORS\Agent\Logger;
+
+$isCli = (php_sapi_name() === 'cli');
+
+if (!$isCli) {
+    header('Content-Type: application/json');
+}
+
+$startTime = microtime(true);
+$timestamp = date('Y-m-d H:i:s');
+
+try {
+    $dbConfig = require __DIR__ . '/../config/database.php';
+    $agentConfig = require __DIR__ . '/../config/agent.php';
+    $waConfig = require __DIR__ . '/../config/whatsapp.php';
+
+    $db = new DatabaseConnection($dbConfig);
+    $reminderRepo = new ReminderRepository($db);
+    $whatsappAdapter = WhatsAppAdapterFactory::create($waConfig);
+
+    $logger = null;
+    if ($agentConfig['logging']['enabled'] ?? false) {
+        $logger = new Logger(
+            $agentConfig['logging']['log_file'] ?? __DIR__ . '/../logs/agent.log',
+            'info'
+        );
+    }
+
+    $engine = new ReminderEngine($reminderRepo, $whatsappAdapter, $logger);
+    $result = $engine->processDueReminders(50);
+
+    $duration = round((microtime(true) - $startTime) * 1000, 2);
+
+    $response = [
+        'status' => 'success',
+        'timestamp' => $timestamp,
+        'duration_ms' => $duration,
+        'gateway' => $whatsappAdapter->getGatewayName(),
+        'total_found' => $result['total_found'],
+        'processed' => $result['processed'],
+        'skipped' => $result['skipped'],
+        'failed' => $result['failed'],
+        'details' => $result['details'],
+    ];
+
+    if ($isCli) {
+        echo "[{$timestamp}] PROACTIVE CRON EXECUTION COMPLETE ({$duration} ms) [Gateway: {$whatsappAdapter->getGatewayName()}]\n";
+        echo "Found: {$result['total_found']} | Processed: {$result['processed']} | Skipped: {$result['skipped']} | Failed: {$result['failed']}\n";
+        if (!empty($result['details'])) {
+            foreach ($result['details'] as $item) {
+                if (($item['status'] ?? '') === 'dispatched') {
+                    echo "  - [DISPATCHED] Reminder #{$item['reminder_id']} -> {$item['phone_number']}: \"{$item['task']}\"\n";
+                } else {
+                    echo "  - [FAILED] Reminder #{$item['reminder_id']}: " . ($item['error'] ?? 'Unknown error') . "\n";
+                }
+            }
+        }
+    } else {
+        echo json_encode($response, JSON_PRETTY_PRINT);
+    }
+
+} catch (\Throwable $e) {
+    $errResp = [
+        'status' => 'error',
+        'timestamp' => $timestamp,
+        'error' => $e->getMessage(),
+    ];
+    if ($isCli) {
+        echo "[{$timestamp}] PROACTIVE CRON ERROR: " . $e->getMessage() . "\n";
+        exit(1);
+    } else {
+        http_response_code(500);
+        echo json_encode($errResp);
+    }
+}

@@ -1,0 +1,109 @@
+<?php
+
+namespace ROBSCORS\LLM\Providers;
+
+use ROBSCORS\LLM\LLMProviderInterface;
+
+/**
+ * OpenAI API Provider
+ * Implementasi LLM Provider untuk OpenAI (gpt-4o-mini / gpt-4o)
+ * Endpoint: https://api.openai.com/v1/chat/completions
+ */
+class OpenAIProvider implements LLMProviderInterface
+{
+    private string $apiKey;
+    private array $defaultOptions;
+
+    public function __construct(string $apiKey, array $defaultOptions = [])
+    {
+        $this->apiKey = trim($apiKey);
+        $this->defaultOptions = array_merge([
+            'model' => 'gpt-4o-mini',
+            'temperature' => 0.7,
+            'max_output_tokens' => 800,
+        ], $defaultOptions);
+    }
+
+    public function generate(string $prompt, array $options = []): array
+    {
+        return $this->chat([
+            ['role' => 'user', 'content' => $prompt]
+        ], $options);
+    }
+
+    public function chat(array $messages, array $options = []): array
+    {
+        if (!$this->isReady()) {
+            throw new \Exception("OpenAI API Key belum dikonfigurasi.");
+        }
+
+        $mergedOptions = array_merge($this->defaultOptions, $options);
+        $model = $mergedOptions['model'] ?? 'gpt-4o-mini';
+
+        $openAiMessages = [];
+        foreach ($messages as $msg) {
+            $role = $msg['role'] ?? 'user';
+            $openAiMessages[] = [
+                'role' => $role,
+                'content' => $msg['content'] ?? ''
+            ];
+        }
+
+        $payload = [
+            'model' => $model,
+            'messages' => $openAiMessages,
+            'temperature' => (float)($mergedOptions['temperature'] ?? 0.7),
+            'max_tokens' => (int)($mergedOptions['max_output_tokens'] ?? 800),
+        ];
+
+        $url = 'https://api.openai.com/v1/chat/completions';
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_URL, $url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
+        curl_setopt($ch, CURLOPT_HTTPHEADER, [
+            'Authorization: Bearer ' . $this->apiKey,
+            'Content-Type: application/json',
+        ]);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+
+        $response = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $error = curl_error($ch);
+        curl_close($ch);
+
+        if ($error) {
+            throw new \Exception("OpenAI cURL Error ({$model}): " . $error);
+        }
+
+        if ($httpCode !== 200) {
+            throw new \Exception("OpenAI HTTP Error {$httpCode} ({$model}): " . $response);
+        }
+
+        $data = json_decode($response, true);
+        if (!isset($data['choices'][0]['message']['content'])) {
+            throw new \Exception("OpenAI Response Format Error ({$model}): " . $response);
+        }
+
+        return [
+            'content' => trim($data['choices'][0]['message']['content']),
+            'finish_reason' => $data['choices'][0]['finish_reason'] ?? 'stop',
+            'usage' => [
+                'prompt_tokens' => $data['usage']['prompt_tokens'] ?? 0,
+                'completion_tokens' => $data['usage']['completion_tokens'] ?? 0,
+                'total_tokens' => $data['usage']['total_tokens'] ?? 0,
+            ]
+        ];
+    }
+
+    public function isReady(): bool
+    {
+        return !empty($this->apiKey);
+    }
+
+    public function getProviderName(): string
+    {
+        return 'OpenAI API';
+    }
+}
