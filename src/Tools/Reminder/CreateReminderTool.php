@@ -35,7 +35,7 @@ class CreateReminderTool implements ToolInterface
 
     public function getDescription(): string
     {
-        return 'Buat pengingat/reminder baru untuk tugas atau kegiatan di masa mendatang.';
+        return 'Buat jadwal/pengingat fleksibel baru (fixed dengan jam pasti atau floating to-do tanpa jam fix), sekaligus cek potensi bentrok dengan jadwal lain.';
     }
 
     public function getParametersSchema(): array
@@ -45,18 +45,28 @@ class CreateReminderTool implements ToolInterface
             'properties' => [
                 'task' => [
                     'type' => 'string',
-                    'description' => 'Tugas atau hal yang ingin diingatkan (contoh: "Belajar Python")',
+                    'description' => 'Tugas atau aktivitas yang ingin dijadwalkan (contoh: "Rapat proyek" atau "Baca buku")',
                 ],
                 'due_time' => [
                     'type' => 'string',
-                    'description' => 'Waktu pengingat dalam format YYYY-MM-DD HH:MM:SS (contoh: "2026-09-05 08:00:00")',
+                    'description' => 'Waktu pengingat dalam format YYYY-MM-DD HH:MM:SS. Jika schedule_mode=floating dan jam belum pasti, isi perkiraan waktu atau kosongkan.',
+                ],
+                'schedule_mode' => [
+                    'type' => 'string',
+                    'enum' => ['fixed', 'floating'],
+                    'description' => 'fixed = ada jam pasti; floating = aktivitas fleksibel tanpa jam mengikat (opsional, default: fixed)',
+                ],
+                'category' => [
+                    'type' => 'string',
+                    'enum' => ['work', 'health', 'personal', 'other'],
+                    'description' => 'Kategori aktivitas (opsional, default: personal)',
                 ],
                 'phone_number' => [
                     'type' => 'string',
                     'description' => 'Nomor HP user (opsional jika sudah terset di konteks)',
                 ],
             ],
-            'required' => ['task', 'due_time'],
+            'required' => ['task'],
         ];
     }
 
@@ -83,6 +93,14 @@ class CreateReminderTool implements ToolInterface
 
         $task = trim($params['task'] ?? '');
         $dueTime = trim($params['due_time'] ?? '');
+        $scheduleMode = in_array($params['schedule_mode'] ?? 'fixed', ['fixed', 'floating'], true)
+            ? ($params['schedule_mode'] ?? 'fixed')
+            : 'fixed';
+        $category = $params['category'] ?? 'personal';
+
+        if ($dueTime === '' && $scheduleMode === 'floating') {
+            $dueTime = date('Y-m-d H:i:s', strtotime('+2 hours'));
+        }
 
         // Normalisasi format waktu (contoh: "08.00.00" atau "08.00" -> "08:00:00")
         $cleanDueTime = preg_replace('/(\d{1,2})\.(\d{2})(?:\.(\d{2}))?/', '$1:$2:$3', $dueTime);
@@ -105,7 +123,15 @@ class CreateReminderTool implements ToolInterface
         $formattedDueTime = date('Y-m-d H:i:s', $timestamp);
 
         try {
-            $reminderId = $this->reminderRepository->createReminder($user['id'], $task, $formattedDueTime);
+            $conflicts = ($scheduleMode === 'fixed')
+                ? $this->reminderRepository->findConflicts((int) $user['id'], $formattedDueTime, 30)
+                : [];
+
+            $reminderId = $this->reminderRepository->createReminder((int) $user['id'], $task, $formattedDueTime, null, [
+                'schedule_mode' => $scheduleMode,
+                'category' => $category,
+                'activity_status' => 'pending',
+            ]);
 
             return [
                 'success' => true,
@@ -113,8 +139,13 @@ class CreateReminderTool implements ToolInterface
                     'reminder_id' => $reminderId,
                     'task' => $task,
                     'due_time' => $formattedDueTime,
+                    'schedule_mode' => $scheduleMode,
+                    'category' => $category,
                     'status' => 'scheduled',
-                    'message' => "Reminder '{$task}' berhasil dibuat untuk tanggal {$formattedDueTime}.",
+                    'conflicts' => $conflicts,
+                    'has_conflict' => !empty($conflicts),
+                    'message' => "Jadwal '{$task}' berhasil dibuat untuk {$formattedDueTime}."
+                        . (!empty($conflicts) ? " Catatan: ada jadwal lain berdekatan (±30 menit)." : ''),
                 ],
                 'error' => null,
             ];

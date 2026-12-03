@@ -111,8 +111,11 @@ class LLMProviderFactory
         if (!empty($dynamicSettings['groq_api_key']) && str_starts_with(trim($dynamicSettings['groq_api_key']), 'gsk_')) {
             $llmConfig['groq']['api_key'] = trim($dynamicSettings['groq_api_key']);
         }
-        if (!empty($dynamicSettings['gemini_api_key']) && (str_starts_with(trim($dynamicSettings['gemini_api_key']), 'AIzaSy') || str_starts_with(trim($dynamicSettings['gemini_api_key']), 'AIza'))) {
-            $llmConfig['gemini']['api_key'] = trim($dynamicSettings['gemini_api_key']);
+        if (!empty($dynamicSettings['gemini_api_key'])) {
+            $gKey = trim($dynamicSettings['gemini_api_key']);
+            if (str_starts_with($gKey, 'AIza') || str_starts_with($gKey, 'AQ.')) {
+                $llmConfig['gemini']['api_key'] = $gKey;
+            }
         }
         if (!empty($dynamicSettings['openai_api_key']) && str_starts_with(trim($dynamicSettings['openai_api_key']), 'sk-')) {
             $llmConfig['openai']['api_key'] = trim($dynamicSettings['openai_api_key']);

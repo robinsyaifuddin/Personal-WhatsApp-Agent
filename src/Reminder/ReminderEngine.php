@@ -18,6 +18,7 @@ use ROBSCORS\WhatsApp\WhatsAppAdapterInterface;
 class ReminderEngine
 {
     private ReminderRepository $reminderRepository;
+    private ?RoutineRepository $routineRepository = null;
     private ?WhatsAppAdapterInterface $whatsappAdapter;
     private ?Logger $logger;
     private ?LLMProviderInterface $llmProvider;
@@ -28,13 +29,20 @@ class ReminderEngine
         ?WhatsAppAdapterInterface $whatsappAdapter = null,
         ?Logger $logger = null,
         ?LLMProviderInterface $llmProvider = null,
-        ?DatabaseConnection $db = null
+        ?DatabaseConnection $db = null,
+        ?RoutineRepository $routineRepository = null
     ) {
         $this->reminderRepository = $reminderRepository;
         $this->whatsappAdapter = $whatsappAdapter;
         $this->logger = $logger;
         $this->llmProvider = $llmProvider;
         $this->db = $db;
+        $this->routineRepository = $routineRepository ?? ($db !== null ? new RoutineRepository($db) : null);
+    }
+
+    public function setRoutineRepository(?RoutineRepository $routineRepository): void
+    {
+        $this->routineRepository = $routineRepository;
     }
 
     public function setWhatsAppAdapter(WhatsAppAdapterInterface $whatsappAdapter): void
@@ -50,6 +58,57 @@ class ReminderEngine
     public function setDatabase(?DatabaseConnection $db): void
     {
         $this->db = $db;
+        if ($db !== null && $this->routineRepository === null) {
+            $this->routineRepository = new RoutineRepository($db);
+        }
+    }
+
+    /**
+     * Sinkronkan master rutinitas aktif ke jadwal eksekusi harian (idempoten per tanggal).
+     */
+    public function syncDailyRoutines(?string $dateYmd = null, ?int $tenantId = null): array
+    {
+        if ($this->routineRepository === null) {
+            return ['generated' => 0, 'skipped_past' => 0];
+        }
+
+        $today = $dateYmd ?? date('Y-m-d');
+        $routines = $this->routineRepository->getActiveRoutinesToGenerate($today, $tenantId);
+        $generated = 0;
+        $skippedPast = 0;
+        $nowTs = time();
+
+        foreach ($routines as $routine) {
+            $routineId = (int) $routine['id'];
+            $userId = (int) $routine['user_id'];
+            $rTenantId = (int) ($routine['tenant_id'] ?? 1);
+            $dueTime = $today . ' ' . $routine['trigger_time'];
+            $dueTs = strtotime($dueTime);
+
+            // Hindari spam jika rutinitas dibuat atau dicek jauh setelah jam lewat (>30 menit lalu)
+            if ($dueTs !== false && $dueTs < ($nowTs - 1800)) {
+                $this->routineRepository->markGeneratedForDate($routineId, $today);
+                $skippedPast++;
+                continue;
+            }
+
+            if (!$this->reminderRepository->existsRoutineInstanceForDate($routineId, $today)) {
+                $this->reminderRepository->createReminder($userId, $routine['title'], $dueTime, $rTenantId, [
+                    'routine_id' => $routineId,
+                    'schedule_mode' => 'routine',
+                    'category' => $routine['category'] ?? 'personal',
+                    'activity_status' => 'pending',
+                ]);
+                $generated++;
+            }
+
+            $this->routineRepository->markGeneratedForDate($routineId, $today);
+        }
+
+        return [
+            'generated' => $generated,
+            'skipped_past' => $skippedPast,
+        ];
     }
 
     /**
@@ -60,6 +119,7 @@ class ReminderEngine
      */
     public function processDueReminders(int $batchSize = 50): array
     {
+        $routineSync = $this->syncDailyRoutines();
         $dueReminders = $this->reminderRepository->getDueReminders($batchSize);
 
         $processed = 0;
@@ -124,6 +184,7 @@ class ReminderEngine
         }
 
         return [
+            'routine_sync' => $routineSync,
             'total_found' => count($dueReminders),
             'processed' => $processed,
             'skipped' => $skipped,
@@ -199,17 +260,25 @@ class ReminderEngine
                     . "\n\n[TUGAS PROAKTIF PENGINGAT WHATSAPP]:"
                     . "\nSekarang waktunya kamu ngechat duluan untuk mengingatkan jadwal/agenda user secara natural, luwes, dan sesuai kondisi."
                     . "\nATURAN WAJIB:"
-                    . "\n1. Bahasa santai, akrab, mengalir seperti chat WA asli dari orang terdekat (bukan template bot, bukan format kaku seperti 'Haiii, Reta mau nemenin ingetin jadwal kamu nih: ... (jam YYYY-MM-DD HH:MM:SS WIB)')."
+                    . "\n1. Tulis pakai huruf kecil semua, mengalir pakai koma (tanpa titik/tanda seru kaku, tanpa emoji, tanpa template), pakai singkatan WA santai kayak km, udh, jgn, blm, bgt, trus, ntar."
                     . "\n2. Sesuaikan nada dengan waktu sekarang ({$timeSlot}, jam {$nowWib} WIB) dan konteks obrolan terakhir."
-                    . "\n3. Jangan tulis tanggal/detik teknis YYYY-MM-DD HH:MM:SS secara mentah; cukup sebutkan waktunya secara natural jika relevan (misal 'udah jam {$dueClock}' atau 'sekarang')."
-                    . "\n4. Pastikan inti pengingat ('{$task}') tersampaikan jelas dalam 1-2 kalimat singkat yang enak dibaca. Tanpa tag <think>, tanpa tanda kutip pembungkus, tanpa markdown berlebihan.";
+                    . "\n3. Jangan tulis tanggal/detik teknis YYYY-MM-DD HH:MM:SS secara mentah; cukup sebutkan jamnya secara santai kalau perlu (misal 'udh jam {$dueClock}' atau 'bentar lagi')."
+                    . "\n4. Pastikan inti pengingat ('{$task}') tersampaikan jelas dalam 1 chat pendek yang hangat & akrab. Tanpa tag <think> atau tanda kutip pembungkus.";
 
                 if ($memoriesText !== '') {
                     $systemPrompt .= "\n\n[FAKTA & KEBIASAAN USER]:\n{$memoriesText}";
                 }
 
+                $scheduleMode = (string) ($reminder['schedule_mode'] ?? 'fixed');
+                $modeLabel = match ($scheduleMode) {
+                    'routine' => 'Rutinitas Harian',
+                    'floating' => 'Aktivitas Fleksibel',
+                    default => 'Jadwal Permintaan User',
+                };
+
                 $userPrompt = "Nama kontak user: " . ($userName ?: 'kamu')
                     . "\nWaktu saat ini: {$nowWib} WIB ({$timeSlot})"
+                    . "\nTipe jadwal: {$modeLabel}"
                     . "\nAgenda yang harus diingatkan sekarang: {$task}"
                     . ($dueTime !== '' ? "\nJadwal tersimpan: {$dueTime}" : '');
 

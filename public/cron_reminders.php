@@ -71,6 +71,7 @@ try {
         'timestamp' => $timestamp,
         'duration_ms' => $duration,
         'gateway' => $whatsappAdapter->getGatewayName(),
+        'routine_sync' => $result['routine_sync'] ?? ['generated' => 0, 'skipped_past' => 0],
         'total_found' => $result['total_found'],
         'processed' => $result['processed'],
         'skipped' => $result['skipped'],

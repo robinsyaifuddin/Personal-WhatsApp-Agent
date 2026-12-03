@@ -75,21 +75,49 @@ CREATE TABLE IF NOT EXISTS memories (
     INDEX idx_importance (importance)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 6. Reminders table
+-- 6. Routines table (Master Jadwal Rutinitas Harian / Mingguan)
+CREATE TABLE IF NOT EXISTS routines (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    user_id INT NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    category ENUM('work', 'health', 'personal', 'other') DEFAULT 'personal',
+    schedule_type ENUM('daily', 'weekdays', 'weekends', 'custom') DEFAULT 'daily',
+    days_of_week VARCHAR(32) NOT NULL DEFAULT '1,2,3,4,5,6,7',
+    trigger_time TIME NOT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    last_generated_date DATE NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_routines_tenant_user (tenant_id, user_id),
+    INDEX idx_routines_active (is_active)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 7. Reminders table (Eksekusi Jadwal Rutinitas & Jadwal Fleksibel)
 CREATE TABLE IF NOT EXISTS reminders (
     id INT AUTO_INCREMENT PRIMARY KEY,
     tenant_id INT NOT NULL DEFAULT 1,
     user_id INT NOT NULL,
+    routine_id INT NULL,
     task TEXT NOT NULL,
+    schedule_mode ENUM('routine', 'fixed', 'floating') DEFAULT 'fixed',
+    category ENUM('work', 'health', 'personal', 'other') DEFAULT 'personal',
     due_time TIMESTAMP NOT NULL,
     status ENUM('scheduled', 'sent', 'cancelled') DEFAULT 'scheduled',
+    activity_status ENUM('pending', 'done', 'skipped', 'snoozed') DEFAULT 'pending',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     sent_at TIMESTAMP NULL,
+    completed_at TIMESTAMP NULL,
     FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (routine_id) REFERENCES routines(id) ON DELETE SET NULL,
     INDEX idx_tenant_id (tenant_id),
-    INDEX idx_user_id (user_id)
+    INDEX idx_user_id (user_id),
+    INDEX idx_due_status (status, due_time),
+    INDEX idx_routine_id (routine_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 7. Settings table (Dynamic Persona & System Prompt)

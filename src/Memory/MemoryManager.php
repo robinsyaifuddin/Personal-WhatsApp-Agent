@@ -4,6 +4,7 @@ namespace ROBSCORS\Memory;
 
 use ROBSCORS\Agent\AgentCore;
 use ROBSCORS\Reminder\ReminderRepository;
+use ROBSCORS\Reminder\RoutineRepository;
 use ROBSCORS\Tenant\TenantContext;
 use ROBSCORS\Tools\ToolRouter;
 use ROBSCORS\Tools\Utility\GetTimeTool;
@@ -14,6 +15,8 @@ use ROBSCORS\Tools\Reminder\CreateReminderTool;
 use ROBSCORS\Tools\Reminder\ListRemindersTool;
 use ROBSCORS\Tools\Reminder\UpdateReminderTool;
 use ROBSCORS\Tools\Reminder\DeleteReminderTool;
+use ROBSCORS\Tools\Reminder\ManageRoutineTool;
+use ROBSCORS\Tools\Reminder\GetScheduleOverviewTool;
 use ROBSCORS\Tools\Persona\UpdatePersonaTool;
 use ROBSCORS\Tools\WhatsApp\SendWhatsAppMessageTool;
 
@@ -29,6 +32,7 @@ class MemoryManager
     private ConversationRepository $conversationRepository;
     private MemoryRepository $memoryRepository;
     private ReminderRepository $reminderRepository;
+    private RoutineRepository $routineRepository;
     private SettingsRepository $settingsRepository;
     private ToolRouter $toolRouter;
     private ?AgentCore $agent = null;
@@ -40,6 +44,8 @@ class MemoryManager
     private ListRemindersTool $listRemindersTool;
     private UpdateReminderTool $updateReminderTool;
     private DeleteReminderTool $deleteReminderTool;
+    private ManageRoutineTool $manageRoutineTool;
+    private GetScheduleOverviewTool $getScheduleOverviewTool;
     private UpdatePersonaTool $updatePersonaTool;
     private ?SendWhatsAppMessageTool $sendWhatsAppMessageTool = null;
 
@@ -50,6 +56,7 @@ class MemoryManager
         $this->conversationRepository = new ConversationRepository($db);
         $this->memoryRepository = new MemoryRepository($db);
         $this->reminderRepository = new ReminderRepository($db);
+        $this->routineRepository = new RoutineRepository($db);
         $this->settingsRepository = new SettingsRepository($db);
         $this->toolRouter = new ToolRouter();
 
@@ -58,11 +65,13 @@ class MemoryManager
         $this->searchMemoryTool = new SearchMemoryTool($this);
         $this->deleteMemoryTool = new DeleteMemoryTool($this);
 
-        // Inisialisasi tools reminder
+        // Inisialisasi tools reminder & jadwal asisten
         $this->createReminderTool = new CreateReminderTool($this, $this->reminderRepository);
         $this->listRemindersTool = new ListRemindersTool($this, $this->reminderRepository);
         $this->updateReminderTool = new UpdateReminderTool($this, $this->reminderRepository);
         $this->deleteReminderTool = new DeleteReminderTool($this, $this->reminderRepository);
+        $this->manageRoutineTool = new ManageRoutineTool($this, $this->routineRepository, $this->reminderRepository);
+        $this->getScheduleOverviewTool = new GetScheduleOverviewTool($this, $this->reminderRepository, $this->routineRepository);
 
         // Inisialisasi tool persona
         $this->updatePersonaTool = new UpdatePersonaTool($this->settingsRepository);
@@ -77,6 +86,8 @@ class MemoryManager
         $this->toolRouter->registerTool($this->listRemindersTool);
         $this->toolRouter->registerTool($this->updateReminderTool);
         $this->toolRouter->registerTool($this->deleteReminderTool);
+        $this->toolRouter->registerTool($this->manageRoutineTool);
+        $this->toolRouter->registerTool($this->getScheduleOverviewTool);
         $this->toolRouter->registerTool($this->updatePersonaTool);
 
         // Auto-Register PostStatusTool, DeleteStatusTool & SendWhatsAppMessageTool jika whatsapp config tersedia
@@ -159,6 +170,8 @@ class MemoryManager
             $this->listRemindersTool->setCurrentPhoneNumber($phoneNumber);
             $this->updateReminderTool->setCurrentPhoneNumber($phoneNumber);
             $this->deleteReminderTool->setCurrentPhoneNumber($phoneNumber);
+            $this->manageRoutineTool->setCurrentPhoneNumber($phoneNumber);
+            $this->getScheduleOverviewTool->setCurrentPhoneNumber($phoneNumber);
 
             // Get atau buat conversation aktif untuk tenant aktif
             $conversation = $this->conversationRepository->getActiveConversation($userId);
@@ -181,11 +194,12 @@ class MemoryManager
             // Auto-Learning: Pelajari instruksi, preferensi & nama panggilan user langsung dari chat
             $this->autoLearnFromUserMessage($userId, $message);
 
-            // Inject long-term memories & reminders user milik tenant aktif ke system instruction Agent
+            // Inject long-term memories, routines & reminders user milik tenant aktif ke system instruction Agent
             if ($this->agent) {
                 $memories = $this->memoryRepository->getMemoriesByUserId($userId);
                 $reminders = $this->reminderRepository->getRemindersByUserId($userId, null, 20);
-                $contextInstruction = $this->buildSystemInstructionWithMemoriesAndReminders($memories, $reminders);
+                $routines = $this->routineRepository->getRoutinesByUserId($userId, false);
+                $contextInstruction = $this->buildSystemInstructionWithMemoriesAndReminders($memories, $reminders, $routines);
                 
                 if ($isOwner) {
                     $contextInstruction .= "\n\n[INSTRUKSI KHUSUS PERINTAH TUAN / OWNER UTAMA]:\nPengirim pesan ini adalah Tuan / Master pemilik bot (" . $normalizedOwner . "). Berikan respon paling hormat, ramah, dan patuhi seluruh perintah Tuan seperti membuat status atau mengirimkan pesan WhatsApp ke nomor orang lain menggunakan tool 'send_whatsapp_message'. Jika Tuan meminta kirim pesan ke nomor tertentu (misal: 'ret, kirim ucapan ke 0857...'), Anda WAJIB langsung memanggil tool 'send_whatsapp_message'!";
@@ -297,9 +311,9 @@ class MemoryManager
     }
 
     /**
-     * Build system instruction dengan daftar memori dan pengingat (reminders) user
+     * Build system instruction dengan daftar memori, rutinitas, dan pengingat (reminders) user
      */
-    private function buildSystemInstructionWithMemoriesAndReminders(array $memories, array $reminders): string
+    private function buildSystemInstructionWithMemoriesAndReminders(array $memories, array $reminders, array $routines = []): string
     {
         $now = date('Y-m-d H:i:s');
         $dayName = [
@@ -307,63 +321,45 @@ class MemoryManager
             'Wednesday' => 'Rabu', 'Thursday' => 'Kamis', 'Friday' => 'Jumat', 'Saturday' => 'Sabtu'
         ][date('l')] ?? date('l');
 
-        $text = "\n\n[INFORMASI WAKTU SAAT INI (WIB)]: {$now} ({$dayName})";
-        $text .= "\n[ATURAN PENGINGAT & SARAN CERDAS (SMART REMINDER)]:";
-        $text .= "\n1. MANDATORI: Setiap kali user meminta untuk membuat, menambah, mencatat, atau mengingatkan jadwal/tugas baru (contoh: 'ingatkan saya...', 'buatin pengingat...', 'ingetin jam 8...'), Anda WAJIB DAN HARUS MENGELUARKAN BLOCK JSON TOOL CALL 'create_reminder' TERLEBIH DAHULU!";
-        $text .= "\n2. DILARANG BERHALUSINASI: DILARANG KERAS mengatakan 'Oke sudah dibuatkan/dicatat' di teks balasan jika Anda belum mengeluarakan block JSON tool call 'create_reminder'!";
-        $text .= "\n3. Hitung waktu presisi untuk parameter 'due_time' (format 'YYYY-MM-DD HH:MM:SS') berdasarkan [INFORMASI WAKTU SAAT INI] ({$now}).";
-        $text .= "\n4. Setelah tool 'create_reminder' berhasil dieksekusi, berikan konfirmasi ramah khas Reta dan secara cerdas tawarkan saran pengingat awal (pre-reminder) yang LOGIS sesuai sisa waktu:";
-        $text .= "\n   - Jika jadwal kurang dari 30 menit lagi: Tawarkan pengingat H-5 menit.";
-        $text .= "\n   - Jika jadwal 1 - 5 jam lagi: Tawarkan pengingat H-30 menit atau H-1 jam.";
-        $text .= "\n   - Jika jadwal besok atau beberapa hari lagi: Tawarkan pengingat H-1 jam atau H-1 hari.";
-        $text .= "\n   - DILARANG HALUSINASI: Jangan pernah menawarkan saran H-1 hari jika sisa waktu kurang dari 24 jam!";
+        $text = "\n\n[KONTEKS WAKTU (WIB)]: {$now} ({$dayName})";
+        $text .= "\n[ATURAN BALAS WA REALISTIS]:";
+        $text .= "\n- Balas pendek mengalir pakai koma (2-4 klausa, huruf kecil semua, tanpa titik kaku/tanda seru/list/bold, tanpa emoji spam), nyambung 100% ke pesan terakhir, dan pakai singkatan WA alami (km, hri, bgt, trus, bsok, blm, ydh, tp, udh, jgn, klo, yg, gmn, msh, ntar, wkwk).";
+        $text .= "\n- Boleh playful, godain dikit, ngambek lucu, atau nyeletuk random yg nyambung biar kerasa kayak chat manusia beneran.";
+        $text .= "\n- Memori di bawah cuma latar belakang: jangan diungkit tiba-tiba kalau tidak nyambung dengan topik sekarang.";
+        $text .= "\n- Peran Asisten Jadwal: kamu mengelola 2 mekanisme jadwal: (1) Rutinitas berulang -> pakai 'manage_routine' (create/list/update/pause/resume/delete), (2) Jadwal fleksibel by request (fixed atau floating) -> pakai 'create_reminder' (task, due_time YYYY-MM-DD HH:MM:SS berbasis {$now}, schedule_mode, category).";
+        $text .= "\n- Jika user tanya jadwal hari ini/besok/kapan kosong -> panggil 'get_schedule_overview'. Jika user bilang sudah selesai/skip/tunda -> panggil 'update_reminder' (activity_status: done/skipped/snoozed + snooze_minutes).";
+        $text .= "\n- Jika 'create_reminder' mengembalikan has_conflict=true, kabari user soal jadwal yang berdekatan dan tawarkan jam alternatif.";
+        $text .= "\n- Tools lain: batalin jadwal -> 'delete_reminder'; ubah persona -> 'update_persona'; posting status WA -> wajib panggil 'post_whatsapp_status'; hapus memori -> 'delete_memory'.";
+        $text .= "\n- Setelah 'create_reminder' atau 'manage_routine' sukses, konfirmasi singkat sesuai vibe ketikan di atas.";
 
-        // Inject daftar pengingat user (Aktif & Histori Lewat)
+        if (!empty($routines)) {
+            $text .= "\n\n[JADWAL RUTINITAS USER]:";
+            foreach ($routines as $rt) {
+                $rtId = (int) $rt['id'];
+                $state = !empty($rt['is_active']) ? 'AKTIF' : 'JEDA';
+                $daysLbl = RoutineRepository::formatDaysLabel($rt['schedule_type'], $rt['days_of_week']);
+                $clock = substr((string) $rt['trigger_time'], 0, 5);
+                $text .= "\n- [Routine ID: {$rtId}] \"{$rt['title']}\" | {$clock} WIB | {$daysLbl} | {$state} ({$rt['category']})";
+            }
+        }
+
         if (!empty($reminders)) {
-            $text .= "\n\n[DAFTAR PENGINGAT / AKTIVITAS USER DI DATABASE]:";
+            $text .= "\n\n[DAFTAR PENGINGAT & AGENDA USER]:";
             foreach ($reminders as $rem) {
                 $remId = (int)$rem['id'];
                 $task = $rem['task'];
                 $due = $rem['due_time'];
-                $st = $rem['status']; // scheduled, sent, cancelled
-                $stDesc = ($st === 'scheduled') ? 'Akan Datang (Belum Terkirim)' : (($st === 'sent') ? 'Sudah Lewat / Selesai Terkirim' : 'Dibatalkan/Dihapus');
-                $text .= "\n- [ID: {$remId}] Tugas: \"{$task}\" | Jadwal: {$due} WIB | Status: {$st} ({$stDesc})";
+                $st = $rem['status'];
+                $actSt = $rem['activity_status'] ?? 'pending';
+                $mode = $rem['schedule_mode'] ?? 'fixed';
+                $stDesc = ($st === 'scheduled') ? 'Akan Datang' : (($st === 'sent') ? 'Sudah Terkirim' : 'Dibatalkan');
+                $text .= "\n- [ID: {$remId}][{$mode}] \"{$task}\" | {$due} WIB | kirim:{$st} ({$stDesc}) | progres:{$actSt}";
             }
-
-            $text .= "\n\n[ATURAN HAPUS & LIHAT AKTIVITAS PENGINGAT]:";
-            $text .= "\n- Jika user mengatakan 'sudah saya lakukan', 'batalkan pengingat X', 'tidak jadi', atau 'hapuskan saja', COCOKKAN tugas/ID dari daftar di atas lalu panggil tool 'delete_reminder' dengan reminder_id yang sesuai!";
-            $text .= "\n- Jika user bertanya 'aktivitas apa saja yang pernah ada?' atau 'apa saja jadwal saya?', sebutkan secara jelas berdasarkan daftar di atas dengan membedakan aktivitas yang sudah lewat (sent) dan yang akan datang (scheduled).";
-            $text .= "\n- DILARANG HALUSINASI: Jangan pernah mengatakan 'belum ada pengingat yang dibuat' jika di daftar di atas terdapat data pengingat user!";
-        } else {
-            $text .= "\n\n[DAFTAR PENGINGAT USER DI DATABASE]: Belum ada pengingat yang tersimpan.";
         }
-
-        $text .= "\n\n[ATURAN PENGATURAN PERSONA & IDENTITAS AI VIA CHAT]:";
-        $text .= "\n- Jika user meminta untuk mengubah nama bot, kepribadian, gaya bicara, atau instruksi persona (contoh: 'ganti nama kamu jadi Maya', 'ubah persona kamu jadi asisten toko baju yang ramah', 'konfigurasi AI persona: ...'), COCOKKAN permintaan user lalu panggil tool 'update_persona' dengan parameter 'bot_name' dan/atau 'system_instruction' yang sesuai!";
-        $text .= "\n- Setelah memanggil tool 'update_persona', konfirmasikan secara ramah ke user bahwa Persona AI baru telah aktif dan otomatis tersimpan di database serta Dashboard Admin.";
-
-        $text .= "\n\n[ATURAN PEMBUATAN & PUBLIKASI STATUS WHATSAPP (MANDATORI Tool 'post_whatsapp_status')]:";
-        $text .= "\n- Jika user meminta atau menginstruksikan Anda untuk membuat, memposting, mengunggah, atau membuatkan status/story WhatsApp (contoh: 'buat status...', 'bikin status...', 'coba buat status wa...', 'upload story...'), KAMU WAJIB SEGERA MEMANGGIL TOOL 'post_whatsapp_status' untuk mempublikasikan status tersebut secara langsung ke WhatsApp Story!";
-        $text .= "\n- DILARANG HANYA MEMBALAS DENGAN TEKS CHAT ATAU MEMBERIKAN DRAFT KALIMAT DI CHAT TANPA MEMANGGIL TOOL 'post_whatsapp_status'. Tool 'post_whatsapp_status' WAJIB dieksekusi agar status benar-benar terbit ke WhatsApp!";
-
-        $text .= "\n\n[ATURAN PENGELOLAAN FAKTA & MEMORI CERDAS]:";
-        $text .= "\n1. RESPON TERFOKUS PADA PESAN USER TERBARU (SANGAT IMPORTANT):";
-        $text .= "\n   - Balasan Anda HARUS 100% relevan HANYA dengan apa yang diucapkan user pada pesan TERBARU saat ini.";
-        $text .= "\n   - Jika user mengucapkan terima kasih ('makasih', 'makasih banyak yaa ret', 'thanks'), balasan CUKUP ucapan sama-sama/terima kasih kembali yang singkat, hangat, dan natural (contoh: 'Sama-sama yaa bin! Seneng deh kalo bisa bantuin 😊' atau 'Sama-sama bin, kabar2in lagi yaa kalo butuh sesuatu!').";
-        $text .= "\n   - DILARANG KERAS mengarang/menerka-nerka aktivitas user yang TIDAK diucapkan di pesan saat ini (contoh: DILARANG menyuruh 'enjoy nongki', 'nanti kabarin kalo udah balik', 'selamat tidur', dll jika user TIDAK mengatakannya di pesan saat ini!).";
-        $text .= "\n2. DILARANG MENGUNGKIT FAKTA/MEMORI TANPA DIPANGGIL:";
-        $text .= "\n   - Memori di bawah ([MEMORI / FAKTA PENTING DARI USER]) adalah PENGETAHUAN LATAR BELAKANG SAJA.";
-        $text .= "\n   - DILARANG UNGKIT ATAU SPAM FAKTA MEMORI LAMA (seperti 'nongkrong', 'hobi', atau 'catatan lampau') secara tiba-tiba jika user TIDAK SEDANG MEMBAHAS TOPIK TERSEBUT di pesan saat ini!";
-        $text .= "\n3. DILARANG MENGULANG-ULANG TOPIK YANG SAMA:";
-        $text .= "\n   - DILARANG mengulang topik yang sama (seperti nongkrong/nongki) di setiap balasan pesan percakapan.";
-        $text .= "\n4. ID MEMORI SPESIFIK: Setiap memori memiliki tag [ID: X]. Jika user meminta menghapus, memperbarui, atau melupakan fakta spesifik, panggil tool 'delete_memory' dengan parameter 'memory_id' yang sesuai!";
-        $text .= "\n5. FAKTA EVENT/AKTIVITAS VS KEBIASAAN RUTIN (TEMPORAL MEMORY):";
-        $text .= "\n   - Catatan kegiatan temporer (contoh: 'User pernah mengabarkan nongkrong') HARUS dianggap sebagai kejadian lampau di masa lalu.";
-        $text .= "\n   - DILARANG KERAS MENGGENERALISASI kejadian temporer menjadi kebiasaan rutin! (Contoh: Jika fakta mencatat user pernah nongkrong, AI CUKUP TAHU user PERNAH nongkrong. DILARANG menganggap/menyebut bahwa user SELALU ATAU RUTIN NONGKRONG TERUS).";
 
         // Inject memori jangka panjang
         if (!empty($memories)) {
-            $text .= "\n\n[MEMORI / FAKTA PENTING DARI USER]:";
+            $text .= "\n\n[MEMORI USER]:";
             foreach ($memories as $mem) {
                 $importanceTag = strtoupper($mem['importance']);
                 $memId = (int)$mem['id'];
@@ -448,6 +444,14 @@ class MemoryManager
     public function getReminderRepository(): ReminderRepository
     {
         return $this->reminderRepository;
+    }
+
+    /**
+     * Get RoutineRepository instance
+     */
+    public function getRoutineRepository(): RoutineRepository
+    {
+        return $this->routineRepository;
     }
 
     /**

@@ -25,8 +25,8 @@ class AgentCore
         $this->logger = null;
         $this->toolRouter = null;
         $this->config = array_merge([
-            'max_history_length' => 10,
-            'temperature' => 0.7,
+            'max_history_length' => 16,
+            'temperature' => 0.85,
             'max_tokens' => 1024,
             'max_tool_iterations' => 3,
         ], $config);
@@ -86,8 +86,9 @@ class AgentCore
     {
         $this->logger?->debug('Processing user input', ['input_length' => strlen($userInput)]);
         
-        // Tambahkan user input ke history
+        // Tambahkan user input ke history lalu trim sebelum masuk LLM agar fokus pada konteks terbaru
         $this->addToHistory('user', $userInput);
+        $this->trimHistory();
 
         $maxIterations = $this->config['max_tool_iterations'];
         $iteration = 0;
@@ -152,12 +153,12 @@ class AgentCore
                     continue;
                 }
 
-                // Safety Net: Jika tidak ada tool call terdeteksi padahal user meminta reminder & belum eksekusi tool
+                // Safety Net: Jika tidak ada tool call terdeteksi padahal user meminta reminder/rutinitas & belum eksekusi tool
                 if ($toolCall === null && $lastExecutedTool === null && $iteration === 1 && $this->toolRouter !== null && $this->toolRouter->hasTool('create_reminder')) {
                     if ($this->hasReminderIntent($userInput)) {
-                        $this->logger?->info('Reminder intent detected but LLM missed tool call. Re-prompting LLM for create_reminder.');
+                        $this->logger?->info('Schedule intent detected but LLM missed tool call. Re-prompting LLM.');
                         $nowStr = date('Y-m-d H:i:s');
-                        $reminderDirective = "[SISTEM MANDATORI]: Pengguna meminta untuk membuat/mencatat pengingat ('{$userInput}'). Anda BELUM mengeluarkan tool call 'create_reminder'. ANDA WAJIB MENGELUARKAN BLOCK JSON TOOL CALL 'create_reminder' SEKARANG JUGA dengan parameter 'task' dan 'due_time' (format YYYY-MM-DD HH:MM:SS) yang dihitung presisi berdasarkan waktu saat ini ({$nowStr})! DILARANG MERESPON DENGAN TEKS 'Sudah dibuatkan' SEBELUM MEMANGGIL TOOL JSON!";
+                        $reminderDirective = "[SISTEM MANDATORI]: Pengguna meminta untuk membuat/mengatur jadwal atau pengingat ('{$userInput}'). Anda BELUM mengeluarkan tool call. Jika ini rutinitas berulang (tiap hari/mingguan), panggil 'manage_routine' (operation='create'). Jika ini jadwal fleksibel/sekali jalan, panggil 'create_reminder' dengan 'task' dan 'due_time' (format YYYY-MM-DD HH:MM:SS berbasis {$nowStr}). KELUARKAN BLOCK JSON TOOL CALL SEKARANG JUGA! DILARANG MERESPON TEKS SEBELUM MEMANGGIL TOOL JSON!";
                         $this->addToHistory('user', $reminderDirective);
                         continue;
                     }
@@ -475,9 +476,10 @@ class AgentCore
         $clean = preg_replace('/\((?:nah,?\s*)?tanpa emoji.*?\)/i', '', $clean);
         $clean = preg_replace('/\([^\)]*?emoji[^\)]*?\)/i', '', $clean);
         
-        // Hapus enter-enter paragraf berlebih (ganti \n\n dengan spasi tunggal atau 1 baris)
-        $clean = preg_replace("/[\r\n]+/", " ", $clean);
-        $clean = preg_replace('/\s+/', ' ', $clean);
+        // Rapikan spasi dan baris baru berlebih tanpa merusak jeda chat WA yang natural
+        $clean = str_replace("\r\n", "\n", $clean);
+        $clean = preg_replace("/\n{3,}/", "\n\n", $clean);
+        $clean = preg_replace('/[ \t]+/', ' ', $clean);
         $clean = trim($clean);
 
         // Jika isi pesan setelah pembersihan masih ada dan valid, kembalikan
@@ -495,7 +497,20 @@ class AgentCore
             if ($lastExecutedTool === 'create_reminder') {
                 $taskName = $lastToolResult['result']['task'] ?? 'jadwal kamu';
                 $dueTime = $lastToolResult['result']['due_time'] ?? '';
-                return "Siipp, pengingat untuk *{$taskName}* (jam {$dueTime} WIB) udh Reta simpen di database yaa! Nanti Reta ingetin tepat waktu. Ada jadwal lain lagi?";
+                return "siipp, jadwal {$taskName} buat {$dueTime} wib udh reta catet ya, nanti reta ingetin";
+            }
+
+            if ($lastExecutedTool === 'manage_routine') {
+                return (string) ($lastToolResult['result']['message'] ?? "siipp, jadwal rutinitas km udh reta atur ya");
+            }
+
+            if ($lastExecutedTool === 'update_reminder') {
+                return "okeee, status jadwalnya udh reta perbarui ya";
+            }
+
+            if ($lastExecutedTool === 'get_schedule_overview') {
+                $total = (int) ($lastToolResult['result']['total_agenda'] ?? 0);
+                return $total > 0 ? "ada {$total} agenda tercatat nih buat tanggal itu" : "jadwalnya masih kosong nih, santai dulu";
             }
 
             if ($lastExecutedTool === 'save_memory') {

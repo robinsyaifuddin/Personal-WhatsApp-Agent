@@ -46,7 +46,11 @@ class ListRemindersTool implements ToolInterface
                 'status' => [
                     'type' => 'string',
                     'enum' => ['all', 'scheduled', 'sent', 'cancelled'],
-                    'description' => 'Filter status reminder (opsional, default: all untuk melihat semua aktivitas termasuk yang sudah lewat)',
+                    'description' => 'Filter status reminder (opsional, default: all)',
+                ],
+                'date' => [
+                    'type' => 'string',
+                    'description' => 'Filter tanggal spesifik format YYYY-MM-DD (opsional)',
                 ],
                 'phone_number' => [
                     'type' => 'string',
@@ -79,20 +83,28 @@ class ListRemindersTool implements ToolInterface
 
         $status = $params['status'] ?? 'all';
         $filterStatus = ($status === 'all') ? null : $status;
+        $dateFilter = isset($params['date']) ? trim((string) $params['date']) : '';
 
         try {
-            $reminders = $this->reminderRepository->getRemindersByUserId($user['id'], $filterStatus);
+            $reminders = ($dateFilter !== '')
+                ? $this->reminderRepository->getRemindersByDate((int) $user['id'], $dateFilter)
+                : $this->reminderRepository->getRemindersByUserId((int) $user['id'], $filterStatus);
 
             return [
                 'success' => true,
                 'result' => [
                     'status_filter' => $status,
+                    'date_filter' => $dateFilter ?: null,
                     'count' => count($reminders),
                     'reminders' => array_map(fn($r) => [
                         'id' => (int) $r['id'],
+                        'routine_id' => isset($r['routine_id']) ? (int) $r['routine_id'] : null,
                         'task' => $r['task'],
+                        'schedule_mode' => $r['schedule_mode'] ?? 'fixed',
+                        'category' => $r['category'] ?? 'personal',
                         'due_time' => $r['due_time'],
                         'status' => $r['status'],
+                        'activity_status' => $r['activity_status'] ?? 'pending',
                         'created_at' => $r['created_at'],
                     ], $reminders),
                 ],

@@ -5,8 +5,9 @@ require_once __DIR__ . '/header.php';
 require_once __DIR__ . '/../../vendor/autoload.php';
 
 use ROBSCORS\Memory\DatabaseConnection;
-use ROBSCORS\Reminder\ReminderRepository;
 use ROBSCORS\Reminder\ReminderEngine;
+use ROBSCORS\Reminder\ReminderRepository;
+use ROBSCORS\Reminder\RoutineRepository;
 use ROBSCORS\WhatsApp\WhatsAppAdapterFactory;
 
 $dbConfig = require __DIR__ . '/../../config/database.php';
@@ -16,6 +17,7 @@ $whatsappAdapter = WhatsAppAdapterFactory::create($waConfig);
 $dbConnected = false;
 $pdo = null;
 $reminderRepo = null;
+$routineRepo = null;
 $alertMessage = '';
 $alertType = 'info';
 
@@ -23,6 +25,7 @@ try {
     $db = new DatabaseConnection($dbConfig);
     $pdo = $db->getConnection();
     $reminderRepo = new ReminderRepository($db);
+    $routineRepo = new RoutineRepository($db);
     $dbConnected = true;
     $settingsRepo = new \ROBSCORS\Memory\SettingsRepository($db);
     $quotaGuard = \ROBSCORS\WhatsApp\QuotaGuard::fromConfigAndSettings($waConfig, $settingsRepo->getAll(1));
@@ -33,21 +36,58 @@ try {
     $dbConnected = false;
 }
 
-// Process Actions
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+// Helper labels
+function getCategoryLabel(string $cat): string
+{
+    return match ($cat) {
+        'work' => 'Kerja',
+        'health' => 'Kesehatan',
+        'personal' => 'Pribadi',
+        default => 'Lainnya',
+    };
+}
+
+function getModeLabel(string $mode): string
+{
+    return match ($mode) {
+        'routine' => 'Rutinitas',
+        'floating' => 'Fleksibel (To-Do)',
+        default => 'Request (Fixed)',
+    };
+}
+
+// Process POST Actions
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $dbConnected) {
     $action = $_POST['action'] ?? '';
 
     if ($action === 'create_reminder') {
-        $userId = (int)($_POST['user_id'] ?? 0);
+        $userId = (int) ($_POST['user_id'] ?? 0);
         $task = trim($_POST['task'] ?? '');
         $dueTimeRaw = trim($_POST['due_time'] ?? '');
+        $scheduleMode = in_array($_POST['schedule_mode'] ?? 'fixed', ['fixed', 'floating'], true)
+            ? $_POST['schedule_mode']
+            : 'fixed';
+        $category = $_POST['category'] ?? 'personal';
 
-        if ($userId > 0 && $task && $dueTimeRaw) {
-            $dueTime = date('Y-m-d H:i:s', strtotime($dueTimeRaw));
-            $remId = $reminderRepo->createReminder($userId, $task, $dueTime, 1);
+        if ($userId > 0 && $task !== '' && ($dueTimeRaw !== '' || $scheduleMode === 'floating')) {
+            $dueTime = $dueTimeRaw !== ''
+                ? date('Y-m-d H:i:s', strtotime($dueTimeRaw))
+                : date('Y-m-d H:i:s', strtotime('+2 hours'));
+            $conflicts = ($scheduleMode === 'fixed')
+                ? $reminderRepo->findConflicts($userId, $dueTime, 30, 1)
+                : [];
+            $remId = $reminderRepo->createReminder($userId, $task, $dueTime, 1, [
+                'schedule_mode' => $scheduleMode,
+                'category' => $category,
+            ]);
             if ($remId > 0) {
-                $alertMessage = "Berhasil menjadwalkan Pengingat WhatsApp #{$remId} untuk jam " . date('d M Y, H:i', strtotime($dueTime)) . " WIB!";
-                $alertType = "success";
+                $alertMessage = "Berhasil menjadwalkan agenda #{$remId} untuk " . date('d M Y, H:i', strtotime($dueTime)) . " WIB.";
+                if (!empty($conflicts)) {
+                    $alertMessage .= " Catatan: terdapat " . count($conflicts) . " jadwal berdekatan dalam rentang 30 menit.";
+                    $alertType = "warning";
+                } else {
+                    $alertType = "success";
+                }
             } else {
                 $alertMessage = "Gagal membuat jadwal pengingat.";
                 $alertType = "danger";
@@ -56,23 +96,103 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $alertMessage = "Harap pilih user WhatsApp, isi pesan agenda, dan tentukan tanggal & waktu.";
             $alertType = "warning";
         }
+    } elseif ($action === 'create_routine') {
+        $userId = (int) ($_POST['user_id'] ?? 0);
+        $title = trim($_POST['title'] ?? '');
+        $triggerTime = trim($_POST['trigger_time'] ?? '');
+        $scheduleType = $_POST['schedule_type'] ?? 'daily';
+        $category = $_POST['category'] ?? 'personal';
+        $daysArr = $_POST['days'] ?? [];
+        $daysStr = is_array($daysArr) ? implode(',', array_map('intval', $daysArr)) : null;
+
+        if ($userId > 0 && $title !== '' && $triggerTime !== '') {
+            $routineId = $routineRepo->createRoutine($userId, $title, $triggerTime, $scheduleType, $daysStr, $category, 1);
+            if ($routineId > 0) {
+                $engine = new ReminderEngine($reminderRepo, $whatsappAdapter, null, null, $db, $routineRepo);
+                $engine->syncDailyRoutines(date('Y-m-d'), 1);
+                $alertMessage = "Rutinitas #{$routineId} ('" . htmlspecialchars($title) . "') berhasil disimpan & diaktifkan.";
+                $alertType = "success";
+            } else {
+                $alertMessage = "Gagal menyimpan jadwal rutinitas.";
+                $alertType = "danger";
+            }
+        } else {
+            $alertMessage = "Harap pilih user, isi nama rutinitas, dan tentukan jam trigger.";
+            $alertType = "warning";
+        }
+    } elseif ($action === 'toggle_routine') {
+        $routineId = (int) ($_POST['routine_id'] ?? 0);
+        $userId = (int) ($_POST['user_id'] ?? 0);
+        $targetState = (int) ($_POST['target_state'] ?? 0) === 1;
+        if ($routineId > 0 && $userId > 0) {
+            $ok = $routineRepo->toggleRoutine($routineId, $userId, $targetState, 1);
+            $alertMessage = $ok
+                ? ("Rutinitas #{$routineId} berhasil " . ($targetState ? "diaktifkan." : "dijeda."))
+                : "Gagal mengubah status rutinitas.";
+            $alertType = $ok ? "success" : "danger";
+        }
+    } elseif ($action === 'edit_routine') {
+        $routineId = (int) ($_POST['routine_id'] ?? 0);
+        $userId = (int) ($_POST['user_id'] ?? 0);
+        $daysArr = $_POST['days'] ?? [];
+        $fields = [
+            'title' => trim($_POST['title'] ?? ''),
+            'trigger_time' => trim($_POST['trigger_time'] ?? ''),
+            'schedule_type' => $_POST['schedule_type'] ?? 'daily',
+            'days_of_week' => is_array($daysArr) ? implode(',', array_map('intval', $daysArr)) : null,
+            'category' => $_POST['category'] ?? 'personal',
+        ];
+        if ($routineId > 0 && $userId > 0 && $fields['title'] !== '') {
+            $ok = $routineRepo->updateRoutine($routineId, $userId, $fields, 1);
+            $alertMessage = $ok ? "Rutinitas #{$routineId} berhasil diperbarui." : "Tidak ada perubahan pada rutinitas.";
+            $alertType = $ok ? "success" : "info";
+        }
+    } elseif ($action === 'delete_routine') {
+        $routineId = (int) ($_POST['routine_id'] ?? 0);
+        $userId = (int) ($_POST['user_id'] ?? 0);
+        if ($routineId > 0 && $userId > 0) {
+            $ok = $routineRepo->deleteRoutine($routineId, $userId, 1);
+            $alertMessage = $ok ? "Rutinitas #{$routineId} dihapus." : "Gagal menghapus rutinitas.";
+            $alertType = $ok ? "success" : "danger";
+        }
+    } elseif ($action === 'mark_activity') {
+        $remId = (int) ($_POST['reminder_id'] ?? 0);
+        $userId = (int) ($_POST['user_id'] ?? 0);
+        $activityAction = $_POST['activity_action'] ?? 'done';
+
+        if ($remId > 0 && $userId > 0) {
+            if ($activityAction === 'snooze_30') {
+                $snoozeTo = date('Y-m-d H:i:s', strtotime('+30 minutes'));
+                $ok = $reminderRepo->updateActivityStatus($remId, $userId, 'snoozed', $snoozeTo, 1);
+                $alertMessage = $ok ? "Agenda #{$remId} ditunda 30 menit ke jam " . date('H:i', strtotime($snoozeTo)) . " WIB." : "Gagal menunda agenda.";
+            } elseif ($activityAction === 'snooze_tomorrow') {
+                $oldTime = trim($_POST['current_due_time'] ?? '');
+                $clock = $oldTime !== '' ? date('H:i:s', strtotime($oldTime)) : '09:00:00';
+                $snoozeTo = date('Y-m-d', strtotime('+1 day')) . ' ' . $clock;
+                $ok = $reminderRepo->updateActivityStatus($remId, $userId, 'snoozed', $snoozeTo, 1);
+                $alertMessage = $ok ? "Agenda #{$remId} digeser ke besok jam " . substr($clock, 0, 5) . " WIB." : "Gagal menggeser agenda.";
+            } else {
+                $statusVal = in_array($activityAction, ['done', 'skipped', 'pending'], true) ? $activityAction : 'done';
+                $ok = $reminderRepo->updateActivityStatus($remId, $userId, $statusVal, null, 1);
+                $alertMessage = $ok ? "Status aktivitas #{$remId} diperbarui menjadi '{$statusVal}'." : "Gagal memperbarui aktivitas.";
+            }
+            $alertType = $ok ? "success" : "danger";
+        }
     } elseif ($action === 'edit_reminder') {
-        $remId = (int)($_POST['reminder_id'] ?? 0);
-        $userId = (int)($_POST['user_id'] ?? 0);
+        $remId = (int) ($_POST['reminder_id'] ?? 0);
+        $userId = (int) ($_POST['user_id'] ?? 0);
         $task = trim($_POST['task'] ?? '');
         $dueTimeRaw = trim($_POST['due_time'] ?? '');
         $status = trim($_POST['status'] ?? 'scheduled');
+        $activityStatus = trim($_POST['activity_status'] ?? 'pending');
+        $category = trim($_POST['category'] ?? 'personal');
+        $scheduleMode = trim($_POST['schedule_mode'] ?? 'fixed');
 
-        if ($remId > 0 && $userId > 0 && $task && $dueTimeRaw) {
+        if ($remId > 0 && $userId > 0 && $task !== '' && $dueTimeRaw !== '') {
             $dueTime = date('Y-m-d H:i:s', strtotime($dueTimeRaw));
-            $ok = $reminderRepo->updateReminder($remId, $userId, $task, $dueTime, $status, 1);
-            if ($ok) {
-                $alertMessage = "Perubahan pengingat #{$remId} berhasil disimpan.";
-                $alertType = "success";
-            } else {
-                $alertMessage = "Gagal memperbarui pengingat.";
-                $alertType = "danger";
-            }
+            $ok = $reminderRepo->updateReminder($remId, $userId, $task, $dueTime, $status, 1, $category, $scheduleMode, $activityStatus);
+            $alertMessage = $ok ? "Perubahan agenda #{$remId} berhasil disimpan." : "Gagal memperbarui agenda.";
+            $alertType = $ok ? "success" : "danger";
         }
     } elseif ($action === 'trigger_due') {
         try {
@@ -84,42 +204,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } catch (\Throwable $eLlm) {
                 $llmProvider = null;
             }
-            $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter, null, $llmProvider, $db);
+            $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter, null, $llmProvider, $db, $routineRepo);
             $res = $reminderEngine->processDueReminders(50);
-            $alertMessage = "Proses Selesai: {$res['total_found']} agenda jatuh tempo, {$res['processed']} terkirim ke WhatsApp.";
+            $genCount = (int) ($res['routine_sync']['generated'] ?? 0);
+            $alertMessage = "Sinkron Rutinitas: +{$genCount} agenda hari ini | Jatuh tempo: {$res['total_found']}, terkirim: {$res['processed']} ke WhatsApp.";
             $alertType = "success";
         } catch (\Throwable $e) {
             $alertMessage = "Gagal memproses agenda jatuh tempo: " . $e->getMessage();
             $alertType = "danger";
         }
     } elseif ($action === 'cancel_reminder') {
-        $remId = (int)($_POST['reminder_id'] ?? 0);
-        $uId = (int)($_POST['user_id'] ?? 0);
+        $remId = (int) ($_POST['reminder_id'] ?? 0);
+        $uId = (int) ($_POST['user_id'] ?? 0);
         if ($remId > 0) {
             $ok = $reminderRepo->cancelReminder($remId, $uId, 1);
-            if ($ok) {
-                $alertMessage = "Jadwal #{$remId} telah dibatalkan.";
-                $alertType = "warning";
-            } else {
-                $alertMessage = "Gagal membatalkan jadwal.";
-                $alertType = "danger";
-            }
+            $alertMessage = $ok ? "Jadwal #{$remId} telah dibatalkan." : "Gagal membatalkan jadwal.";
+            $alertType = $ok ? "warning" : "danger";
         }
     } elseif ($action === 'delete_reminder') {
-        $remId = (int)($_POST['reminder_id'] ?? 0);
-        $uId = (int)($_POST['user_id'] ?? 0);
+        $remId = (int) ($_POST['reminder_id'] ?? 0);
+        $uId = (int) ($_POST['user_id'] ?? 0);
         if ($remId > 0) {
             $ok = $reminderRepo->deleteReminder($remId, $uId, 1);
-            if ($ok) {
-                $alertMessage = "Pengingat #{$remId} berhasil dihapus.";
-                $alertType = "success";
-            } else {
-                $alertMessage = "Gagal menghapus pengingat.";
-                $alertType = "danger";
-            }
+            $alertMessage = $ok ? "Agenda #{$remId} berhasil dihapus." : "Gagal menghapus agenda.";
+            $alertType = $ok ? "success" : "danger";
         }
     } elseif ($action === 'send_instant') {
-        $remId = (int)($_POST['reminder_id'] ?? 0);
+        $remId = (int) ($_POST['reminder_id'] ?? 0);
         $phone = trim($_POST['phone_number'] ?? '');
         $task = trim($_POST['task'] ?? '');
 
@@ -132,12 +243,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } catch (\Throwable $eLlm) {
                 $llmProvider = null;
             }
-            $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter, null, $llmProvider, $db);
+            $reminderEngine = new ReminderEngine($reminderRepo, $whatsappAdapter, null, $llmProvider, $db, $routineRepo);
             $msg = $reminderEngine->generateDynamicReminderMessage([
                 'id' => $remId,
-                'user_id' => (int)($_POST['user_id'] ?? 0),
+                'user_id' => (int) ($_POST['user_id'] ?? 0),
                 'task' => $task,
                 'due_time' => date('Y-m-d H:i:s'),
+                'schedule_mode' => $_POST['schedule_mode'] ?? 'fixed',
                 'user_name' => '',
             ]);
             $res = $whatsappAdapter->sendMessage($phone, $msg);
@@ -153,100 +265,243 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// Fetch stats and lists
+// Filters & Month Navigation
+$selectedMonth = isset($_GET['month']) && preg_match('/^\d{4}-\d{2}$/', $_GET['month'])
+    ? $_GET['month']
+    : date('Y-m');
+$selectedDate = isset($_GET['date']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $_GET['date'])
+    ? $_GET['date']
+    : '';
+$modeFilter = isset($_GET['mode']) && in_array($_GET['mode'], ['all', 'routine', 'fixed', 'floating'], true)
+    ? $_GET['mode']
+    : 'all';
+$activeTab = isset($_GET['tab']) && $_GET['tab'] === 'routines' ? 'routines' : 'agenda';
+
+// Fetch Stats, Users, Routines, and Reminders
 $countScheduled = 0;
-$countSent = 0;
-$countCancelled = 0;
 $countDueWaiting = 0;
+$todayTotal = 0;
+$todayDone = 0;
+$activeRoutineCount = 0;
+$totalRoutineCount = 0;
 $usersList = [];
 $allReminders = [];
+$allRoutines = [];
 
 if ($pdo) {
     try {
+        // Auto-sync daily routines softly on page load so today's calendar is always accurate
+        $syncEngine = new ReminderEngine($reminderRepo, null, null, null, $db, $routineRepo);
+        $syncEngine->syncDailyRoutines(date('Y-m-d'), 1);
+
+        $todayYmd = date('Y-m-d');
         $statsRow = $pdo->query("
-            SELECT 
+            SELECT
                 SUM(CASE WHEN status = 'scheduled' THEN 1 ELSE 0 END) AS countScheduled,
-                SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS countSent,
-                SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS countCancelled,
-                SUM(CASE WHEN status = 'scheduled' AND due_time <= NOW() THEN 1 ELSE 0 END) AS countDueWaiting
-            FROM reminders 
+                SUM(CASE WHEN status = 'scheduled' AND due_time <= NOW() THEN 1 ELSE 0 END) AS countDueWaiting,
+                SUM(CASE WHEN DATE(due_time) = '{$todayYmd}' AND status != 'cancelled' THEN 1 ELSE 0 END) AS todayTotal,
+                SUM(CASE WHEN DATE(due_time) = '{$todayYmd}' AND activity_status = 'done' THEN 1 ELSE 0 END) AS todayDone
+            FROM reminders
             WHERE tenant_id = 1
         ")->fetch(PDO::FETCH_ASSOC);
 
-        $countScheduled = (int)($statsRow['countScheduled'] ?? 0);
-        $countSent = (int)($statsRow['countSent'] ?? 0);
-        $countCancelled = (int)($statsRow['countCancelled'] ?? 0);
-        $countDueWaiting = (int)($statsRow['countDueWaiting'] ?? 0);
+        $countScheduled = (int) ($statsRow['countScheduled'] ?? 0);
+        $countDueWaiting = (int) ($statsRow['countDueWaiting'] ?? 0);
+        $todayTotal = (int) ($statsRow['todayTotal'] ?? 0);
+        $todayDone = (int) ($statsRow['todayDone'] ?? 0);
 
-        // Fetch users
         $usersList = $pdo->query("SELECT id, name, phone_number FROM users WHERE tenant_id = 1 ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+        $allRoutines = $routineRepo->getAllRoutines(1);
+        $totalRoutineCount = count($allRoutines);
+        foreach ($allRoutines as $rt) {
+            if (!empty($rt['is_active'])) {
+                $activeRoutineCount++;
+            }
+        }
 
-        // Fetch all reminders
+        // Fetch reminders for calendar & table
         $stmt = $pdo->prepare("
-            SELECT r.*, u.phone_number, u.name as user_name 
-            FROM reminders r 
-            JOIN users u ON r.user_id = u.id 
-            WHERE r.tenant_id = 1 
-            ORDER BY r.due_time ASC 
-            LIMIT 100
+            SELECT r.*, u.phone_number, u.name AS user_name
+            FROM reminders r
+            JOIN users u ON r.user_id = u.id
+            WHERE r.tenant_id = 1
+            ORDER BY r.due_time DESC, r.id DESC
+            LIMIT 200
         ");
         $stmt->execute();
         $allReminders = $stmt->fetchAll(PDO::FETCH_ASSOC);
     } catch (\Throwable $e) {
-        // Fallback
+        // Graceful fallback
     }
-}
-
-// Fallback demo data jika DB lokal kosong atau standby
-if (empty($allReminders)) {
-    $countScheduled = 3;
-    $countSent = 12;
-    $countCancelled = 1;
-    $countDueWaiting = 0;
-    $allReminders = [
-        ['id' => 101, 'user_id' => 1, 'user_name' => 'John Doe', 'phone_number' => '628123456789', 'task' => 'Review Laporan Finansial Q2', 'due_time' => date('Y-m-d 09:30:00'), 'status' => 'scheduled'],
-        ['id' => 102, 'user_id' => 2, 'user_name' => 'Sarah Connor', 'phone_number' => '628987654321', 'task' => 'Meeting Operasional Tim Support', 'due_time' => date('Y-m-d 14:00:00'), 'status' => 'scheduled'],
-        ['id' => 103, 'user_id' => 3, 'user_name' => 'Budi Santoso', 'phone_number' => '628571234567', 'task' => 'Follow up Renewal Server Cloud', 'due_time' => date('Y-m-d 16:30:00', strtotime('+1 day')), 'status' => 'scheduled'],
-        ['id' => 99, 'user_id' => 1, 'user_name' => 'John Doe', 'phone_number' => '628123456789', 'task' => 'Daily WhatsApp Briefing Pagi', 'due_time' => date('Y-m-d 07:00:00', strtotime('-1 day')), 'status' => 'sent']
-    ];
 }
 
 // Calendar Calculation
-$currentYear = (int)date('Y');
-$currentMonth = (int)date('m');
-$daysInMonth = (int)cal_days_in_month(CAL_GREGORIAN, $currentMonth, $currentYear);
-$firstDayOfWeek = (int)date('w', strtotime("{$currentYear}-{$currentMonth}-01")); // 0 (Sun) to 6 (Sat)
-$todayDay = (int)date('j');
+$monthStartTs = strtotime($selectedMonth . '-01');
+$currentYear = (int) date('Y', $monthStartTs);
+$currentMonth = (int) date('m', $monthStartTs);
+$daysInMonth = (int) cal_days_in_month(CAL_GREGORIAN, $currentMonth, $currentYear);
+$firstDayOfWeek = (int) date('w', $monthStartTs);
+$todayYmd = date('Y-m-d');
+$prevMonth = date('Y-m', strtotime('-1 month', $monthStartTs));
+$nextMonth = date('Y-m', strtotime('+1 month', $monthStartTs));
 
-// Group reminders by day of this month
 $calendarDayMap = [];
 foreach ($allReminders as $r) {
+    if ($r['status'] === 'cancelled') {
+        continue;
+    }
     $time = strtotime($r['due_time']);
-    if (date('Y-m', $time) === date('Y-m')) {
-        $d = (int)date('j', $time);
-        $calendarDayMap[$d][] = $r;
+    if (date('Y-m', $time) === $selectedMonth) {
+        $d = (int) date('j', $time);
+        $calendarDayMap[$d]['total'] = ($calendarDayMap[$d]['total'] ?? 0) + 1;
+        if (($r['schedule_mode'] ?? 'fixed') === 'routine') {
+            $calendarDayMap[$d]['routine'] = ($calendarDayMap[$d]['routine'] ?? 0) + 1;
+        } else {
+            $calendarDayMap[$d]['request'] = ($calendarDayMap[$d]['request'] ?? 0) + 1;
+        }
     }
 }
+
+// Filtered list for Agenda table
+$filteredReminders = array_values(array_filter($allReminders, static function (array $r) use ($selectedDate, $modeFilter): bool {
+    if ($selectedDate !== '' && date('Y-m-d', strtotime($r['due_time'])) !== $selectedDate) {
+        return false;
+    }
+    if ($modeFilter !== 'all' && ($r['schedule_mode'] ?? 'fixed') !== $modeFilter) {
+        return false;
+    }
+    return true;
+}));
 ?>
+
+<style>
+    .schedule-segment {
+        display: inline-flex;
+        background: #F3F4F6;
+        padding: 4px;
+        border-radius: 9999px;
+        gap: 4px;
+        width: 100%;
+    }
+    .schedule-segment-btn {
+        flex: 1;
+        border: none;
+        background: transparent;
+        border-radius: 9999px;
+        padding: 7px 14px;
+        font-size: 0.82rem;
+        font-weight: 700;
+        color: #4B5563;
+        cursor: pointer;
+        transition: all 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .schedule-segment-btn.active {
+        background: #FFFFFF;
+        color: #111827;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .day-pill-check {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 34px;
+        height: 34px;
+        border-radius: 9999px;
+        border: 1px solid #E5E7EB;
+        background: #FFFFFF;
+        font-size: 0.74rem;
+        font-weight: 700;
+        color: #4B5563;
+        cursor: pointer;
+        user-select: none;
+        transition: all 0.15s ease;
+    }
+    .day-check-input:checked + .day-pill-check {
+        background: #2563EB;
+        color: #FFFFFF;
+        border-color: #2563EB;
+    }
+    .cal-day-link {
+        text-decoration: none;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        min-height: 54px;
+        border-radius: 12px;
+        padding: 4px;
+        transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .cal-day-link:hover {
+        transform: translateY(-1px);
+        border-color: #93C5FD !important;
+    }
+    .cal-dot-row {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+        margin-top: 3px;
+    }
+    .cal-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        display: inline-block;
+    }
+    .quick-act-btn {
+        border: 1px solid #E5E7EB;
+        background: #FFFFFF;
+        border-radius: 9999px;
+        padding: 4px 10px;
+        font-size: 0.74rem;
+        font-weight: 600;
+        color: #374151;
+        transition: all 0.15s ease;
+    }
+    .quick-act-btn:hover {
+        background: #EFF6FF;
+        border-color: #BFDBFE;
+        color: #1D4ED8;
+    }
+    .nav-tab-clean {
+        border: 1px solid transparent;
+        background: transparent;
+        border-radius: 9999px;
+        padding: 7px 16px;
+        font-size: 0.84rem;
+        font-weight: 700;
+        color: #6B7280;
+        text-decoration: none;
+        transition: all 0.15s ease;
+    }
+    .nav-tab-clean.active {
+        background: #111827;
+        color: #FFFFFF;
+    }
+    .nav-tab-clean:not(.active):hover {
+        background: #F3F4F6;
+        color: #111827;
+    }
+</style>
 
 <!-- Header Title & Action -->
 <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
     <div>
         <h2 class="fw-extrabold mb-1" style="font-size: 1.85rem; letter-spacing: -0.03em; color: var(--text-heading);">
-            Kalender & Jadwal
+            Kalender, Rutinitas & Jadwal
         </h2>
-        <p class="text-muted mb-0" style="font-size: 0.88rem;">Pantau timeline agenda harian, kalender bulanan, dan jadwal otomatisasi WhatsApp.</p>
+        <p class="text-muted mb-0" style="font-size: 0.88rem;">Kelola rutinitas harian otomatis, jadwal fleksibel by request, dan progres aktivitas bersama Reta.</p>
     </div>
 
-    <div class="d-flex align-items-center gap-2">
-        <div class="pill-date-btn">
-            <i class="fa-regular fa-calendar text-muted"></i>
-            <span><?= date('D, d M Y') ?></span>
-        </div>
+    <div class="d-flex align-items-center gap-2 flex-wrap">
+        <a href="?month=<?= date('Y-m') ?>&date=<?= $todayYmd ?>" class="pill-date-btn text-decoration-none">
+            <i class="fa-regular fa-calendar"></i>
+            <span>Hari Ini: <?= date('D, d M Y') ?></span>
+        </a>
         <form method="POST" action="" class="m-0">
             <input type="hidden" name="action" value="trigger_due">
             <button type="submit" class="pill-action-dark">
-                <i class="fa-solid fa-bolt small text-warning"></i> Kirim Agenda Jatuh Tempo
+                <i class="fa-solid fa-bolt small"></i> Sync & Kirim Jatuh Tempo
             </button>
         </form>
     </div>
@@ -259,123 +514,155 @@ foreach ($allReminders as $r) {
     </div>
 <?php endif; ?>
 
-<!-- 4 Stat Summary Cards (Oripio Style) -->
+<!-- 4 Stat Summary Cards -->
 <div class="row g-4 mb-4">
     <div class="col-lg-3 col-sm-6">
         <div class="oripio-card h-100">
             <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="text-muted fw-semibold small">Menunggu Jam</span>
-                <i class="fa-regular fa-clock fs-5"></i>
+                <span class="text-muted fw-semibold small">Agenda Hari Ini</span>
+                <i class="fa-regular fa-calendar-check fs-5"></i>
             </div>
-            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= number_format($countScheduled) ?></h3>
-            <span class="badge rounded-pill fw-bold" style="background: #EFF6FF; color: #2563EB; font-size: 0.72rem;">Aktif Terjadwal</span>
+            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= number_format($todayTotal) ?></h3>
+            <span class="badge rounded-pill fw-bold" style="background: #EFF6FF; color: #2563EB; font-size: 0.72rem;">Rutinitas + Request</span>
         </div>
     </div>
     <div class="col-lg-3 col-sm-6">
         <div class="oripio-card h-100">
             <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="text-muted fw-semibold small">Jatuh Tempo Siap Kirim</span>
-                <i class="fa-solid fa-bell fs-5"></i>
+                <span class="text-muted fw-semibold small">Aktivitas Selesai</span>
+                <i class="fa-solid fa-circle-check fs-5"></i>
             </div>
-            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= number_format($countDueWaiting) ?></h3>
-            <span class="badge rounded-pill fw-bold" style="background: <?= $countDueWaiting > 0 ? '#FEE2E2; color: #DC2626' : '#F3F4F6; color: #6B7280' ?>; font-size: 0.72rem;">
-                <?= $countDueWaiting > 0 ? 'Perlu Diproses' : 'Semua Beres' ?>
+            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);">
+                <?= $todayDone ?><span class="text-muted fw-semibold" style="font-size: 1rem;">/<?= $todayTotal ?></span>
+            </h3>
+            <span class="badge rounded-pill fw-bold" style="background: #ECFDF5; color: #059669; font-size: 0.72rem;">
+                <?= $todayTotal > 0 ? round(($todayDone / $todayTotal) * 100) . '% Selesai Hari Ini' : 'Belum Ada Agenda' ?>
             </span>
         </div>
     </div>
     <div class="col-lg-3 col-sm-6">
         <div class="oripio-card h-100">
             <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="text-muted fw-semibold small">Terkirim ke WhatsApp</span>
-                <i class="fa-solid fa-circle-check fs-5"></i>
+                <span class="text-muted fw-semibold small">Rutinitas Aktif</span>
+                <i class="fa-solid fa-repeat fs-5"></i>
             </div>
-            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= number_format($countSent) ?></h3>
-            <span class="badge rounded-pill fw-bold" style="background: #ECFDF5; color: #059669; font-size: 0.72rem;">Sukses Terkirim</span>
+            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);">
+                <?= $activeRoutineCount ?><span class="text-muted fw-semibold" style="font-size: 1rem;">/<?= $totalRoutineCount ?></span>
+            </h3>
+            <span class="badge rounded-pill fw-bold" style="background: #F3F4F6; color: #374151; font-size: 0.72rem;">Auto-Trigger Harian</span>
         </div>
     </div>
     <div class="col-lg-3 col-sm-6">
         <div class="oripio-card h-100">
             <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="text-muted fw-semibold small">Total Agenda</span>
-                <i class="fa-regular fa-calendar fs-5"></i>
+                <span class="text-muted fw-semibold small">Antrian WA</span>
+                <i class="fa-regular fa-clock fs-5"></i>
             </div>
-            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= count($allReminders) ?></h3>
-            <span class="badge rounded-pill fw-bold" style="background: #F3F4F6; color: #4B5563; font-size: 0.72rem;">Database Record</span>
+            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= number_format($countScheduled) ?></h3>
+            <span class="badge rounded-pill fw-bold" style="background: <?= $countDueWaiting > 0 ? '#FEE2E2; color: #DC2626' : '#F3F4F6; color: #6B7280' ?>; font-size: 0.72rem;">
+                <?= $countDueWaiting > 0 ? "{$countDueWaiting} Siap Kirim" : 'Semua Terkendali' ?>
+            </span>
         </div>
     </div>
 </div>
 
-<!-- Main Row: Interactive Month Calendar (Left 7) & Add Reminder (Right 5) -->
+<!-- Main Row: Interactive Calendar (Left 7) & Dual-Mode Creator Form (Right 5) -->
 <div class="row g-4 mb-4">
-    <!-- Col Left: Interactive Clean Month Calendar -->
+    <!-- Col Left: Interactive Month Calendar -->
     <div class="col-lg-7">
-        <div class="oripio-card h-100">
-            <div class="d-flex justify-content-between align-items-center mb-3">
-                <div class="d-flex align-items-center gap-2">
-                    <i class="fa-regular fa-calendar-days fs-5"></i>
-                    <h6 class="fw-extrabold mb-0" style="color: var(--text-heading);">Kalender Bulan <?= date('F Y') ?></h6>
+        <div class="oripio-card h-100 d-flex flex-column justify-content-between">
+            <div>
+                <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                    <div class="d-flex align-items-center gap-2">
+                        <i class="fa-regular fa-calendar-days fs-5"></i>
+                        <h6 class="fw-extrabold mb-0" style="color: var(--text-heading);">Kalender <?= date('F Y', $monthStartTs) ?></h6>
+                    </div>
+                    <div class="d-flex align-items-center gap-2">
+                        <a href="?month=<?= $prevMonth ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-2"><i class="fa-solid fa-chevron-left small"></i></a>
+                        <a href="?month=<?= date('Y-m') ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-3 fw-semibold" style="font-size: 0.75rem;">Bulan Ini</a>
+                        <a href="?month=<?= $nextMonth ?>&mode=<?= htmlspecialchars($modeFilter) ?>" class="btn btn-sm btn-light border rounded-pill px-2"><i class="fa-solid fa-chevron-right small"></i></a>
+                    </div>
                 </div>
-                <span class="badge rounded-pill" style="background: #EFF6FF; color: #2563EB; font-size: 0.75rem; font-weight: 700;">Hari Ini: Tgl <?= $todayDay ?></span>
+
+                <div class="row g-1 text-center mb-2" style="font-size: 0.74rem; font-weight: 700; color: var(--text-muted);">
+                    <div class="col">MIN</div>
+                    <div class="col">SEN</div>
+                    <div class="col">SEL</div>
+                    <div class="col">RAB</div>
+                    <div class="col">KAM</div>
+                    <div class="col">JUM</div>
+                    <div class="col">SAB</div>
+                </div>
+
+                <div class="row g-1 text-center">
+                    <?php
+                    for ($blank = 0; $blank < $firstDayOfWeek; $blank++) {
+                        echo '<div class="col"><div class="p-2 text-muted opacity-25">&bull;</div></div>';
+                    }
+
+                    $currentColCount = $firstDayOfWeek;
+                    for ($d = 1; $d <= $daysInMonth; $d++) {
+                        $dateStr = sprintf('%s-%02d', $selectedMonth, $d);
+                        $isToday = ($dateStr === $todayYmd);
+                        $isSelected = ($dateStr === $selectedDate);
+                        $dayInfo = $calendarDayMap[$d] ?? null;
+                        $eventCount = $dayInfo['total'] ?? 0;
+                        $hasRoutine = !empty($dayInfo['routine']);
+                        $hasRequest = !empty($dayInfo['request']);
+
+                        $cellBg = $isSelected ? '#111827' : ($isToday ? '#2563EB' : ($eventCount > 0 ? '#F8FAFC' : '#FFFFFF'));
+                        $numColor = ($isToday || $isSelected) ? '#FFFFFF' : 'var(--text-heading)';
+                        $border = ($isToday || $isSelected) ? '1px solid transparent' : '1px solid #E5E7EB';
+
+                        echo '<div class="col">';
+                        echo '<a href="?month=' . urlencode($selectedMonth) . '&date=' . urlencode($dateStr) . '&mode=' . urlencode($modeFilter) . '#agendaPanel" class="cal-day-link" style="background: ' . $cellBg . '; border: ' . $border . ';">';
+                        echo '<span style="font-size: 0.85rem; font-weight: ' . (($isToday || $isSelected) ? '800' : '600') . '; color: ' . $numColor . ';">' . $d . '</span>';
+
+                        if ($eventCount > 0) {
+                            echo '<div class="cal-dot-row">';
+                            if ($hasRoutine) {
+                                echo '<span class="cal-dot" style="background: ' . (($isToday || $isSelected) ? '#86EFAC' : '#059669') . ';" title="Ada Rutinitas"></span>';
+                            }
+                            if ($hasRequest) {
+                                echo '<span class="cal-dot" style="background: ' . (($isToday || $isSelected) ? '#93C5FD' : '#2563EB') . ';" title="Ada Jadwal Fleksibel"></span>';
+                            }
+                            echo '<span style="font-size: 0.65rem; font-weight: 700; color: ' . (($isToday || $isSelected) ? '#E5E7EB' : '#4B5563') . ';">' . $eventCount . '</span>';
+                            echo '</div>';
+                        }
+
+                        echo '</a></div>';
+
+                        $currentColCount++;
+                        if ($currentColCount % 7 === 0 && $d < $daysInMonth) {
+                            echo '</div><div class="row g-1 text-center mt-1">';
+                        }
+                    }
+
+                    $remaining = (7 - ($currentColCount % 7)) % 7;
+                    for ($blank = 0; $blank < $remaining; $blank++) {
+                        echo '<div class="col"><div class="p-2 text-muted opacity-25">&bull;</div></div>';
+                    }
+                    ?>
+                </div>
             </div>
 
-            <!-- Calendar Days Header -->
-            <div class="row g-1 text-center mb-2" style="font-size: 0.74rem; font-weight: 700; color: var(--text-muted);">
-                <div class="col">MIN</div>
-                <div class="col">SEN</div>
-                <div class="col">SEL</div>
-                <div class="col">RAB</div>
-                <div class="col">KAM</div>
-                <div class="col">JUM</div>
-                <div class="col">SAB</div>
-            </div>
-
-            <!-- Calendar Grid -->
-            <div class="row g-1 text-center">
-                <?php
-                // Empty cells before the first day of month
-                for ($blank = 0; $blank < $firstDayOfWeek; $blank++) {
-                    echo '<div class="col" style="min-height: 52px;"><div class="p-2 text-muted opacity-25">&bull;</div></div>';
-                }
-
-                // Month days
-                $currentColCount = $firstDayOfWeek;
-                for ($d = 1; $d <= $daysInMonth; $d++) {
-                    $isToday = ($d === $todayDay);
-                    $hasEvents = isset($calendarDayMap[$d]);
-                    $eventCount = $hasEvents ? count($calendarDayMap[$d]) : 0;
-
-                    $cellBg = $isToday ? '#2563EB' : ($hasEvents ? '#EFF6FF' : '#F9FAFB');
-                    $numColor = $isToday ? '#FFFFFF' : 'var(--text-heading)';
-                    $border = $isToday ? 'none' : '1px solid #F3F4F6';
-
-                    echo '<div class="col" style="min-height: 52px;">';
-                    echo '<div class="p-1 rounded-3 d-flex flex-column align-items-center justify-content-center h-100" style="background: ' . $cellBg . '; border: ' . $border . ';">';
-                    echo '<span style="font-size: 0.85rem; font-weight: ' . ($isToday ? '800' : '600') . '; color: ' . $numColor . ';">' . $d . '</span>';
-                    
-                    if ($hasEvents) {
-                        $dotColor = $isToday ? '#FFFFFF' : '#2563EB';
-                        echo '<span class="badge rounded-pill mt-1" style="font-size: 0.6rem; padding: 2px 5px; background: ' . ($isToday ? 'rgba(255,255,255,0.25)' : '#DBEAFE') . '; color: ' . $dotColor . ';">' . $eventCount . ' Jadwal</span>';
-                    }
-                    
-                    echo '</div></div>';
-
-                    $currentColCount++;
-                    if ($currentColCount % 7 === 0 && $d < $daysInMonth) {
-                        echo '</div><div class="row g-1 text-center mt-1">';
-                    }
-                }
-
-                // Fill remaining cells
-                $remaining = (7 - ($currentColCount % 7)) % 7;
-                for ($blank = 0; $blank < $remaining; $blank++) {
-                    echo '<div class="col" style="min-height: 52px;"><div class="p-2 text-muted opacity-25">&bull;</div></div>';
-                }
-                ?>
+            <div class="d-flex justify-content-between align-items-center pt-3 mt-3 border-top flex-wrap gap-2" style="font-size: 0.76rem;">
+                <div class="d-flex align-items-center gap-3 text-muted">
+                    <span><span class="cal-dot me-1" style="background:#059669;"></span> Rutinitas Harian</span>
+                    <span><span class="cal-dot me-1" style="background:#2563EB;"></span> Jadwal Request</span>
+                </div>
+                <?php if ($selectedDate !== ''): ?>
+                    <a href="?month=<?= urlencode($selectedMonth) ?>&mode=<?= urlencode($modeFilter) ?>#agendaPanel" class="text-decoration-none fw-bold text-primary">
+                        Tampilkan Semua Tanggal
+                    </a>
+                <?php else: ?>
+                    <span class="text-muted">Klik tanggal untuk filter agenda</span>
+                <?php endif; ?>
             </div>
         </div>
     </div>
 
-    <!-- Col Right: Form Tambah Jadwal Pengingat -->
+    <!-- Col Right: Form Tambah Jadwal (Fleksibel vs Rutinitas) -->
     <div class="col-lg-5">
         <div class="oripio-card h-100">
             <div class="d-flex justify-content-between align-items-center mb-3">
@@ -385,258 +672,652 @@ foreach ($allReminders as $r) {
                 </div>
             </div>
 
-            <form method="POST" action="">
+            <div class="schedule-segment mb-3" role="tablist">
+                <button type="button" class="schedule-segment-btn active" id="btnModeFlexible" onclick="switchCreatorMode('flexible')">
+                    Fleksibel / Request
+                </button>
+                <button type="button" class="schedule-segment-btn" id="btnModeRoutine" onclick="switchCreatorMode('routine')">
+                    Rutinitas Harian
+                </button>
+            </div>
+
+            <!-- Form 1: Jadwal Fleksibel -->
+            <form method="POST" action="" id="formFlexible">
                 <input type="hidden" name="action" value="create_reminder">
 
                 <div class="mb-3">
                     <label class="form-label small fw-bold text-muted">User WhatsApp Penerima</label>
                     <select name="user_id" class="form-select rounded-pill px-3 py-2 small" required>
                         <option value="">-- Pilih Kontak User --</option>
-                        <?php if (!empty($usersList)): ?>
-                            <?php foreach ($usersList as $u): ?>
-                                <option value="<?= $u['id'] ?>"><?= htmlspecialchars($u['name'] ?: $u['phone_number']) ?> (+<?= htmlspecialchars($u['phone_number']) ?>)</option>
-                            <?php endforeach; ?>
-                        <?php else: ?>
-                            <option value="1">John Doe (+628123456789)</option>
-                            <option value="2">Sarah Connor (+628987654321)</option>
-                        <?php endif; ?>
+                        <?php foreach ($usersList as $u): ?>
+                            <option value="<?= $u['id'] ?>"><?= htmlspecialchars($u['name'] ?: $u['phone_number']) ?> (+<?= htmlspecialchars($u['phone_number']) ?>)</option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+
+                <div class="row g-2 mb-3">
+                    <div class="col-6">
+                        <label class="form-label small fw-bold text-muted">Sifat Jadwal</label>
+                        <select name="schedule_mode" id="flexModeSelect" class="form-select rounded-pill px-3 py-2 small" onchange="toggleFlexTimeRequired()">
+                            <option value="fixed">Jam Pasti (Fixed)</option>
+                            <option value="floating">To-Do Fleksibel</option>
+                        </select>
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label small fw-bold text-muted">Kategori</label>
+                        <select name="category" class="form-select rounded-pill px-3 py-2 small">
+                            <option value="personal">Pribadi</option>
+                            <option value="work">Kerja</option>
+                            <option value="health">Kesehatan</option>
+                            <option value="other">Lainnya</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="mb-3">
+                    <label class="form-label small fw-bold text-muted">Pesan Agenda / Aktivitas</label>
+                    <textarea name="task" class="form-control rounded-4 p-3 small" rows="2" placeholder="Contoh: Rapat evaluasi bulanan jam 14:00..." required></textarea>
+                </div>
+
+                <div class="mb-4">
+                    <label class="form-label small fw-bold text-muted" id="flexDueLabel">Tanggal & Jam Pengiriman (WIB)</label>
+                    <input type="datetime-local" name="due_time" id="flexDueInput" class="form-control rounded-pill px-3 py-2 small font-monospace" value="<?= date('Y-m-d\TH:i', strtotime('+1 hour')) ?>" required>
+                </div>
+
+                <button type="submit" class="pill-action-dark w-100 justify-content-center py-2" style="font-size: 0.9rem;">
+                    <i class="fa-solid fa-calendar-check small"></i> Simpan Jadwal Fleksibel
+                </button>
+            </form>
+
+            <!-- Form 2: Rutinitas Harian -->
+            <form method="POST" action="" id="formRoutine" style="display: none;">
+                <input type="hidden" name="action" value="create_routine">
+
+                <div class="mb-3">
+                    <label class="form-label small fw-bold text-muted">User WhatsApp Penerima</label>
+                    <select name="user_id" class="form-select rounded-pill px-3 py-2 small" required>
+                        <option value="">-- Pilih Kontak User --</option>
+                        <?php foreach ($usersList as $u): ?>
+                            <option value="<?= $u['id'] ?>"><?= htmlspecialchars($u['name'] ?: $u['phone_number']) ?> (+<?= htmlspecialchars($u['phone_number']) ?>)</option>
+                        <?php endforeach; ?>
                     </select>
                 </div>
 
                 <div class="mb-3">
-                    <label class="form-label small fw-bold text-muted">Pesan Agenda / Pengingat</label>
-                    <textarea name="task" class="form-control rounded-4 p-3 small" rows="3" placeholder="Contoh: Rapat evaluasi bulanan tim jam 14:00..." required></textarea>
+                    <label class="form-label small fw-bold text-muted">Nama Rutinitas</label>
+                    <input type="text" name="title" class="form-control rounded-pill px-3 py-2 small" placeholder="Contoh: Olahraga pagi / Review target harian" required>
                 </div>
 
-                <div class="mb-4">
-                    <label class="form-label small fw-bold text-muted">Tanggal & Jam Pengiriman (WIB)</label>
-                    <input type="datetime-local" name="due_time" class="form-control rounded-pill px-3 py-2 small font-monospace" value="<?= date('Y-m-d\TH:i', strtotime('+1 hour')) ?>" required>
+                <div class="row g-2 mb-3">
+                    <div class="col-6">
+                        <label class="form-label small fw-bold text-muted">Jam Trigger (WIB)</label>
+                        <input type="time" name="trigger_time" class="form-control rounded-pill px-3 py-2 small font-monospace" value="07:00" required>
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label small fw-bold text-muted">Kategori</label>
+                        <select name="category" class="form-select rounded-pill px-3 py-2 small">
+                            <option value="health">Kesehatan</option>
+                            <option value="work">Kerja</option>
+                            <option value="personal">Pribadi</option>
+                            <option value="other">Lainnya</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="mb-3">
+                    <label class="form-label small fw-bold text-muted">Pola Pengulangan</label>
+                    <select name="schedule_type" id="routineScheduleType" class="form-select rounded-pill px-3 py-2 small" onchange="toggleCustomDays()">
+                        <option value="daily">Setiap Hari (Senin - Minggu)</option>
+                        <option value="weekdays">Hari Kerja (Senin - Jumat)</option>
+                        <option value="weekends">Akhir Pekan (Sabtu - Minggu)</option>
+                        <option value="custom">Pilih Hari Tertentu</option>
+                    </select>
+                </div>
+
+                <div class="mb-4" id="customDaysWrap" style="display: none;">
+                    <label class="form-label small fw-bold text-muted d-block">Pilih Hari Aktif</label>
+                    <div class="d-flex flex-wrap gap-1">
+                        <?php
+                        $dayOpts = [1 => 'Sn', 2 => 'Sl', 3 => 'Rb', 4 => 'Km', 5 => 'Jm', 6 => 'Sb', 7 => 'Mg'];
+                        foreach ($dayOpts as $num => $lbl):
+                        ?>
+                            <div>
+                                <input type="checkbox" class="d-none day-check-input" id="cday<?= $num ?>" name="days[]" value="<?= $num ?>" checked>
+                                <label class="day-pill-check" for="cday<?= $num ?>"><?= $lbl ?></label>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
                 </div>
 
                 <button type="submit" class="pill-action-dark w-100 justify-content-center py-2" style="font-size: 0.9rem;">
-                    <i class="fa-solid fa-calendar-check small"></i> Simpan Jadwal WhatsApp
+                    <i class="fa-solid fa-repeat small"></i> Aktifkan Rutinitas Harian
                 </button>
             </form>
         </div>
     </div>
 </div>
 
-<!-- Daftar Seluruh Agenda & Pengingat -->
-<div class="oripio-card">
-    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-        <div>
-            <h6 class="fw-extrabold mb-0" style="color: var(--text-heading); font-size: 1.05rem;">Agenda & Jadwal Terdata</h6>
-            <small class="text-muted">Daftar reminder terjadwal, waktu pengiriman, dan aksi manajemen.</small>
+<!-- Lower Panel: Unified Tabs (Agenda Harian vs Master Rutinitas) -->
+<div class="oripio-card" id="agendaPanel">
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-3">
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+            <button type="button" class="nav-tab-clean <?= $activeTab === 'agenda' ? 'active' : '' ?>" id="tabBtnAgenda" onclick="switchPanelTab('agenda')">
+                Timeline & Agenda <?= $selectedDate !== '' ? '(' . date('d M', strtotime($selectedDate)) . ')' : '' ?>
+            </button>
+            <button type="button" class="nav-tab-clean <?= $activeTab === 'routines' ? 'active' : '' ?>" id="tabBtnRoutines" onclick="switchPanelTab('routines')">
+                Master Rutinitas (<?= count($allRoutines) ?>)
+            </button>
         </div>
-        <span class="text-muted small fw-semibold">Total: <?= count($allReminders) ?> Agenda</span>
+
+        <div class="d-flex align-items-center gap-2 flex-wrap" id="agendaFilters">
+            <?php
+            $modes = ['all' => 'Semua', 'routine' => 'Rutinitas', 'fixed' => 'Request', 'floating' => 'To-Do'];
+            foreach ($modes as $mKey => $mLabel):
+                $isActiveMode = ($modeFilter === $mKey);
+            ?>
+                <a href="?month=<?= urlencode($selectedMonth) ?>&date=<?= urlencode($selectedDate) ?>&mode=<?= $mKey ?>#agendaPanel"
+                   class="btn btn-sm rounded-pill px-3 fw-semibold <?= $isActiveMode ? 'btn-primary' : 'btn-light border text-muted' ?>"
+                   style="font-size: 0.76rem;">
+                    <?= $mLabel ?>
+                </a>
+            <?php endforeach; ?>
+        </div>
     </div>
 
-    <div class="table-responsive">
-        <table class="oripio-table align-middle">
-            <thead>
-                <tr>
-                    <th>KODE</th>
-                    <th>PENERIMA WHATSAPP</th>
-                    <th>AGENDA / PENGINGAT</th>
-                    <th>JADWAL KIRIM</th>
-                    <th>STATUS</th>
-                    <th class="text-end">AKSI</th>
-                </tr>
-            </thead>
-            <tbody>
-                <?php if (empty($allReminders)): ?>
+    <!-- Tab 1: Agenda & Activity Table -->
+    <div id="panelAgenda" style="<?= $activeTab === 'agenda' ? '' : 'display:none;' ?>">
+        <div class="table-responsive">
+            <table class="oripio-table align-middle">
+                <thead>
                     <tr>
-                        <td colspan="6" class="text-center py-4 text-muted">Belum ada agenda yang dijadwalkan.</td>
+                        <th>KODE</th>
+                        <th>PENERIMA</th>
+                        <th>AGENDA & TIPE</th>
+                        <th>JADWAL KIRIM</th>
+                        <th>PROGRES AKTIVITAS</th>
+                        <th class="text-end">AKSI CEPAT</th>
                     </tr>
-                <?php else: ?>
-                    <?php foreach ($allReminders as $rem): ?>
+                </thead>
+                <tbody>
+                    <?php if (empty($filteredReminders)): ?>
                         <tr>
-                            <td>
-                                <span class="font-monospace fw-semibold" style="color: #4B5563;">#<?= $rem['id'] ?></span>
-                            </td>
-                            <td>
-                                <span class="fw-bold text-dark d-block"><?= htmlspecialchars($rem['user_name'] ?: $rem['phone_number']) ?></span>
-                                <small class="text-muted font-monospace">+<?= htmlspecialchars($rem['phone_number']) ?></small>
-                            </td>
-                            <td>
-                                <span class="fw-semibold text-dark"><?= htmlspecialchars($rem['task']) ?></span>
-                            </td>
-                            <td>
-                                <span class="badge rounded-pill bg-light text-secondary border px-2 py-1" style="font-size: 0.75rem;">
-                                    <i class="fa-regular fa-clock me-1 text-primary"></i> <?= date('d M Y, H:i', strtotime($rem['due_time'])) ?>
-                                </span>
-                            </td>
-                            <td>
-                                <?php if ($rem['status'] === 'scheduled'): ?>
-                                    <?php if (strtotime($rem['due_time']) <= time()): ?>
-                                        <span class="badge rounded-pill fw-bold" style="background: #FEE2E2; color: #DC2626; font-size: 0.75rem;">Jatuh Tempo</span>
-                                    <?php else: ?>
-                                        <span class="badge rounded-pill fw-bold" style="background: #EFF6FF; color: #2563EB; font-size: 0.75rem;">Menunggu Jam</span>
-                                    <?php endif; ?>
-                                <?php elseif ($rem['status'] === 'sent'): ?>
-                                    <span class="badge-success-pill">
-                                        <i class="fa-solid fa-circle-check"></i> Terkirim
+                            <td colspan="6" class="text-center py-4 text-muted">Belum ada agenda yang cocok dengan filter ini.</td>
+                        </tr>
+                    <?php else: ?>
+                        <?php foreach ($filteredReminders as $rem):
+                            $mode = $rem['schedule_mode'] ?? 'fixed';
+                            $cat = $rem['category'] ?? 'personal';
+                            $actStatus = $rem['activity_status'] ?? 'pending';
+                        ?>
+                            <tr>
+                                <td>
+                                    <span class="font-monospace fw-semibold text-secondary">#<?= (int) $rem['id'] ?></span>
+                                </td>
+                                <td>
+                                    <span class="fw-bold text-dark d-block"><?= htmlspecialchars($rem['user_name'] ?: $rem['phone_number']) ?></span>
+                                    <small class="text-muted font-monospace">+<?= htmlspecialchars($rem['phone_number']) ?></small>
+                                </td>
+                                <td>
+                                    <div class="fw-semibold text-dark <?= $actStatus === 'done' ? 'text-decoration-line-through text-muted' : '' ?>">
+                                        <?= htmlspecialchars($rem['task']) ?>
+                                    </div>
+                                    <div class="d-flex align-items-center gap-1 mt-1 flex-wrap">
+                                        <span class="badge rounded-pill border text-dark fw-semibold" style="background: <?= $mode === 'routine' ? '#ECFDF5; border-color:#A7F3D0 !important; color:#065F46 !important;' : '#EFF6FF; border-color:#BFDBFE !important; color:#1E40AF !important;' ?> font-size: 0.68rem;">
+                                            <?= getModeLabel($mode) ?>
+                                        </span>
+                                        <span class="badge rounded-pill bg-light text-secondary border fw-normal" style="font-size: 0.68rem;">
+                                            <?= getCategoryLabel($cat) ?>
+                                        </span>
+                                    </div>
+                                </td>
+                                <td>
+                                    <span class="badge rounded-pill bg-light text-secondary border px-2 py-1" style="font-size: 0.74rem;">
+                                        <i class="fa-regular fa-clock me-1"></i> <?= date('d M Y, H:i', strtotime($rem['due_time'])) ?>
                                     </span>
-                                <?php else: ?>
-                                    <span class="badge rounded-pill bg-light text-muted border px-2 py-1" style="font-size: 0.75rem;"><?= htmlspecialchars($rem['status']) ?></span>
-                                <?php endif; ?>
-                            </td>
-                            <td class="text-end">
-                                <div class="dropdown">
-                                    <button class="btn btn-sm btn-light border-0 rounded-circle" type="button" data-bs-toggle="dropdown" aria-expanded="false" style="width: 32px; height: 32px;">
-                                        <i class="fa-solid fa-ellipsis-vertical text-muted"></i>
-                                    </button>
-                                    <ul class="dropdown-menu dropdown-menu-end shadow-sm border border-light-subtle rounded-3 p-2" style="font-size: 0.85rem;">
-                                        <li>
-                                            <button type="button" class="dropdown-item rounded-2 py-2 d-flex align-items-center gap-2" data-bs-toggle="modal" data-bs-target="#previewModal<?= $rem['id'] ?>">
-                                                <i class="fa-solid fa-eye text-primary"></i> <span>Preview Pesan</span>
-                                            </button>
-                                        </li>
-                                        <li>
-                                            <button type="button" class="dropdown-item rounded-2 py-2 d-flex align-items-center gap-2" data-bs-toggle="modal" data-bs-target="#editModal<?= $rem['id'] ?>">
-                                                <i class="fa-solid fa-pen-to-square text-warning"></i> <span>Edit Agenda</span>
-                                            </button>
-                                        </li>
-                                        <li><hr class="dropdown-divider my-1"></li>
-                                        <li>
-                                            <form method="POST" action="" onsubmit="return confirm('Hapus jadwal #<?= $rem['id'] ?> ini?');">
-                                                <input type="hidden" name="action" value="delete_reminder">
-                                                <input type="hidden" name="reminder_id" value="<?= $rem['id'] ?>">
-                                                <input type="hidden" name="user_id" value="<?= $rem['user_id'] ?? 1 ?>">
-                                                <button type="submit" class="dropdown-item rounded-2 py-2 text-danger fw-semibold d-flex align-items-center gap-2">
-                                                    <i class="fa-solid fa-trash-can text-danger"></i> <span>Hapus</span>
+                                    <div class="mt-1" style="font-size: 0.7rem;">
+                                        <?php if ($rem['status'] === 'sent'): ?>
+                                            <span class="text-success fw-semibold">WA Terkirim</span>
+                                        <?php elseif ($rem['status'] === 'cancelled'): ?>
+                                            <span class="text-muted">Dibatalkan</span>
+                                        <?php elseif (strtotime($rem['due_time']) <= time()): ?>
+                                            <span class="text-danger fw-semibold">Jatuh Tempo</span>
+                                        <?php else: ?>
+                                            <span class="text-primary fw-semibold">Terjadwal</span>
+                                        <?php endif; ?>
+                                    </div>
+                                </td>
+                                <td>
+                                    <?php if ($actStatus === 'done'): ?>
+                                        <span class="badge-success-pill"><i class="fa-solid fa-check"></i> Selesai</span>
+                                    <?php elseif ($actStatus === 'snoozed'): ?>
+                                        <span class="badge rounded-pill fw-bold" style="background:#FEF3C7; color:#B45309; font-size:0.74rem;">Ditunda</span>
+                                    <?php elseif ($actStatus === 'skipped'): ?>
+                                        <span class="badge rounded-pill bg-light text-muted border fw-semibold" style="font-size:0.74rem;">Dilewati</span>
+                                    <?php else: ?>
+                                        <span class="badge rounded-pill fw-bold" style="background:#EFF6FF; color:#2563EB; font-size:0.74rem;">Pending</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td class="text-end">
+                                    <div class="d-inline-flex align-items-center gap-1">
+                                        <?php if ($actStatus !== 'done' && $rem['status'] !== 'cancelled'): ?>
+                                            <form method="POST" action="" class="d-inline">
+                                                <input type="hidden" name="action" value="mark_activity">
+                                                <input type="hidden" name="reminder_id" value="<?= (int) $rem['id'] ?>">
+                                                <input type="hidden" name="user_id" value="<?= (int) $rem['user_id'] ?>">
+                                                <input type="hidden" name="activity_action" value="done">
+                                                <button type="submit" class="quick-act-btn" title="Tandai Selesai">
+                                                    <i class="fa-solid fa-check"></i> Selesai
                                                 </button>
                                             </form>
-                                        </li>
-                                    </ul>
-                                </div>
-                            </td>
+                                            <form method="POST" action="" class="d-inline">
+                                                <input type="hidden" name="action" value="mark_activity">
+                                                <input type="hidden" name="reminder_id" value="<?= (int) $rem['id'] ?>">
+                                                <input type="hidden" name="user_id" value="<?= (int) $rem['user_id'] ?>">
+                                                <input type="hidden" name="activity_action" value="snooze_30">
+                                                <button type="submit" class="quick-act-btn" title="Tunda 30 menit">
+                                                    +30m
+                                                </button>
+                                            </form>
+                                        <?php endif; ?>
+
+                                        <div class="dropdown d-inline-block">
+                                            <button class="btn btn-sm btn-light border-0 rounded-circle" type="button" data-bs-toggle="dropdown" aria-expanded="false" style="width: 30px; height: 30px;">
+                                                <i class="fa-solid fa-ellipsis-vertical text-muted"></i>
+                                            </button>
+                                            <ul class="dropdown-menu dropdown-menu-end shadow-sm border border-light-subtle rounded-3 p-2" style="font-size: 0.84rem;">
+                                                <li>
+                                                    <button type="button" class="dropdown-item rounded-2 py-2 d-flex align-items-center gap-2" data-bs-toggle="modal" data-bs-target="#previewModal<?= $rem['id'] ?>">
+                                                        <i class="fa-solid fa-eye"></i> <span>Preview Pesan WA</span>
+                                                    </button>
+                                                </li>
+                                                <li>
+                                                    <button type="button" class="dropdown-item rounded-2 py-2 d-flex align-items-center gap-2" data-bs-toggle="modal" data-bs-target="#editModal<?= $rem['id'] ?>">
+                                                        <i class="fa-solid fa-pen-to-square"></i> <span>Edit Agenda</span>
+                                                    </button>
+                                                </li>
+                                                <li>
+                                                    <form method="POST" action="">
+                                                        <input type="hidden" name="action" value="mark_activity">
+                                                        <input type="hidden" name="reminder_id" value="<?= (int) $rem['id'] ?>">
+                                                        <input type="hidden" name="user_id" value="<?= (int) $rem['user_id'] ?>">
+                                                        <input type="hidden" name="activity_action" value="snooze_tomorrow">
+                                                        <input type="hidden" name="current_due_time" value="<?= htmlspecialchars($rem['due_time']) ?>">
+                                                        <button type="submit" class="dropdown-item rounded-2 py-2 d-flex align-items-center gap-2">
+                                                            <i class="fa-solid fa-forward-step"></i> <span>Geser ke Besok</span>
+                                                        </button>
+                                                    </form>
+                                                </li>
+                                                <li><hr class="dropdown-divider my-1"></li>
+                                                <li>
+                                                    <form method="POST" action="" onsubmit="return confirm('Hapus agenda #<?= $rem['id'] ?> ini?');">
+                                                        <input type="hidden" name="action" value="delete_reminder">
+                                                        <input type="hidden" name="reminder_id" value="<?= (int) $rem['id'] ?>">
+                                                        <input type="hidden" name="user_id" value="<?= (int) $rem['user_id'] ?>">
+                                                        <button type="submit" class="dropdown-item rounded-2 py-2 text-danger fw-semibold d-flex align-items-center gap-2">
+                                                            <i class="fa-solid fa-trash-can"></i> <span>Hapus</span>
+                                                        </button>
+                                                    </form>
+                                                </li>
+                                            </ul>
+                                        </div>
+                                    </div>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Tab 2: Master Routines Table -->
+    <div id="panelRoutines" style="<?= $activeTab === 'routines' ? '' : 'display:none;' ?>">
+        <div class="table-responsive">
+            <table class="oripio-table align-middle">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>PEMILIK</th>
+                        <th>RUTINITAS & KATEGORI</th>
+                        <th>JAM TRIGGER</th>
+                        <th>POLA HARI</th>
+                        <th>STATUS</th>
+                        <th class="text-end">AKSI</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php if (empty($allRoutines)): ?>
+                        <tr>
+                            <td colspan="7" class="text-center py-4 text-muted">Belum ada rutinitas harian. Buat lewat tab "Rutinitas Harian" di kanan atas atau chat langsung ke Reta.</td>
                         </tr>
-                    <?php endforeach; ?>
-                <?php endif; ?>
-            </tbody>
-        </table>
+                    <?php else: ?>
+                        <?php foreach ($allRoutines as $rt): ?>
+                            <tr>
+                                <td><span class="font-monospace fw-semibold text-secondary">#R<?= (int) $rt['id'] ?></span></td>
+                                <td>
+                                    <span class="fw-bold text-dark d-block"><?= htmlspecialchars($rt['user_name'] ?: $rt['phone_number']) ?></span>
+                                    <small class="text-muted font-monospace">+<?= htmlspecialchars($rt['phone_number']) ?></small>
+                                </td>
+                                <td>
+                                    <span class="fw-semibold text-dark d-block"><?= htmlspecialchars($rt['title']) ?></span>
+                                    <span class="badge rounded-pill bg-light text-secondary border fw-normal mt-1" style="font-size: 0.68rem;">
+                                        <?= getCategoryLabel($rt['category'] ?? 'personal') ?>
+                                    </span>
+                                </td>
+                                <td>
+                                    <span class="badge rounded-pill bg-light text-dark border px-2 py-1 font-monospace" style="font-size: 0.78rem;">
+                                        <?= substr((string) $rt['trigger_time'], 0, 5) ?> WIB
+                                    </span>
+                                </td>
+                                <td>
+                                    <span class="small fw-semibold text-secondary">
+                                        <?= htmlspecialchars(RoutineRepository::formatDaysLabel($rt['schedule_type'], $rt['days_of_week'])) ?>
+                                    </span>
+                                </td>
+                                <td>
+                                    <form method="POST" action="" class="d-inline">
+                                        <input type="hidden" name="action" value="toggle_routine">
+                                        <input type="hidden" name="routine_id" value="<?= (int) $rt['id'] ?>">
+                                        <input type="hidden" name="user_id" value="<?= (int) $rt['user_id'] ?>">
+                                        <input type="hidden" name="target_state" value="<?= !empty($rt['is_active']) ? '0' : '1' ?>">
+                                        <button type="submit" class="btn btn-sm rounded-pill px-3 fw-bold border"
+                                                style="font-size: 0.74rem; <?= !empty($rt['is_active']) ? 'background:#ECFDF5; color:#059669; border-color:#A7F3D0;' : 'background:#F3F4F6; color:#6B7280; border-color:#E5E7EB;' ?>">
+                                            <?= !empty($rt['is_active']) ? 'Aktif' : 'Dijeda' ?>
+                                        </button>
+                                    </form>
+                                </td>
+                                <td class="text-end">
+                                    <div class="d-inline-flex align-items-center gap-1">
+                                        <button type="button" class="quick-act-btn" data-bs-toggle="modal" data-bs-target="#editRoutineModal<?= $rt['id'] ?>">
+                                            Edit
+                                        </button>
+                                        <form method="POST" action="" class="d-inline" onsubmit="return confirm('Hapus rutinitas #R<?= $rt['id'] ?>?');">
+                                            <input type="hidden" name="action" value="delete_routine">
+                                            <input type="hidden" name="routine_id" value="<?= (int) $rt['id'] ?>">
+                                            <input type="hidden" name="user_id" value="<?= (int) $rt['user_id'] ?>">
+                                            <button type="submit" class="quick-act-btn text-danger">Hapus</button>
+                                        </form>
+                                    </div>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
     </div>
 </div>
 
-<!-- Modal Dialogs -->
-<?php if (!empty($allReminders)): ?>
-    <?php foreach ($allReminders as $rem): ?>
-        <!-- Modal Preview -->
-        <div class="modal fade" id="previewModal<?= $rem['id'] ?>" tabindex="-1" aria-hidden="true">
-            <div class="modal-dialog modal-dialog-centered">
-                <div class="modal-content border-0 rounded-4 shadow">
+<!-- Modal Dialogs for Reminders -->
+<?php foreach ($filteredReminders as $rem): ?>
+    <div class="modal fade" id="previewModal<?= $rem['id'] ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content border-0 rounded-4 shadow">
+                <div class="modal-header border-bottom-0 pb-0">
+                    <h6 class="modal-title fw-bold text-dark">
+                        <i class="fa-solid fa-eye me-2"></i> Preview Pesan WhatsApp
+                    </h6>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body p-4">
+                    <div class="mb-3 p-3 bg-light rounded-3 border">
+                        <div class="small">
+                            <span class="text-muted d-block">Penerima:</span>
+                            <strong><?= htmlspecialchars($rem['user_name'] ?: $rem['phone_number']) ?> (+<?= htmlspecialchars($rem['phone_number']) ?>)</strong>
+                        </div>
+                        <div class="small mt-2">
+                            <span class="text-muted d-block">Jadwal & Tipe:</span>
+                            <strong class="font-monospace text-primary"><?= date('d M Y, H:i', strtotime($rem['due_time'])) ?> WIB</strong>
+                            <span class="text-muted"> &middot; <?= getModeLabel($rem['schedule_mode'] ?? 'fixed') ?></span>
+                        </div>
+                    </div>
+
+                    <div class="p-3 rounded-4" style="background: #EFEAE2;">
+                        <div class="bg-white p-3 rounded-3 shadow-sm border ms-auto" style="max-width: 90%; border-left: 4px solid #2563EB !important;">
+                            <div class="fw-bold mb-1 small text-primary">
+                                <i class="fa-brands fa-whatsapp me-1"></i> Reta Asisten Jadwal
+                            </div>
+                            <div class="small text-dark mb-2">
+                                eh <?= htmlspecialchars($rem['user_name'] ?: 'kamu') ?>, udah waktunya <?= htmlspecialchars($rem['task']) ?> nih, jangan sampe kelewat ya (nanti kabarin kalo udah beres)
+                            </div>
+                            <div class="text-end text-muted font-monospace" style="font-size: 0.68rem;">
+                                <?= date('H:i', strtotime($rem['due_time'])) ?> <i class="fa-solid fa-check"></i>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer border-top-0 pt-0">
+                    <?php if ($rem['status'] === 'scheduled'): ?>
+                        <form method="POST" action="" class="me-auto">
+                            <input type="hidden" name="action" value="send_instant">
+                            <input type="hidden" name="reminder_id" value="<?= (int) $rem['id'] ?>">
+                            <input type="hidden" name="user_id" value="<?= (int) $rem['user_id'] ?>">
+                            <input type="hidden" name="phone_number" value="<?= htmlspecialchars($rem['phone_number']) ?>">
+                            <input type="hidden" name="task" value="<?= htmlspecialchars($rem['task']) ?>">
+                            <input type="hidden" name="schedule_mode" value="<?= htmlspecialchars($rem['schedule_mode'] ?? 'fixed') ?>">
+                            <button type="submit" class="pill-action-dark py-1 px-3" style="font-size: 0.8rem;">
+                                <i class="fa-solid fa-paper-plane small"></i> Kirim Sekarang
+                            </button>
+                        </form>
+                    <?php endif; ?>
+                    <button type="button" class="btn btn-sm btn-light border rounded-pill px-3" data-bs-dismiss="modal">Tutup</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="editModal<?= $rem['id'] ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content border-0 rounded-4 shadow">
+                <form method="POST" action="">
+                    <input type="hidden" name="action" value="edit_reminder">
+                    <input type="hidden" name="reminder_id" value="<?= (int) $rem['id'] ?>">
                     <div class="modal-header border-bottom-0 pb-0">
                         <h6 class="modal-title fw-bold text-dark">
-                            <i class="fa-solid fa-eye text-primary me-2"></i> Preview Pesan WhatsApp
+                            <i class="fa-solid fa-pen-to-square me-2"></i> Edit Agenda #<?= (int) $rem['id'] ?>
                         </h6>
                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                     </div>
                     <div class="modal-body p-4">
-                        <div class="mb-3 p-3 bg-light rounded-3 border">
-                            <div class="small">
-                                <span class="text-muted d-block">Penerima:</span>
-                                <strong><?= htmlspecialchars($rem['user_name'] ?: $rem['phone_number']) ?> (+<?= htmlspecialchars($rem['phone_number']) ?>)</strong>
+                        <div class="mb-3">
+                            <label class="form-label small fw-bold text-muted">Penerima WhatsApp</label>
+                            <select name="user_id" class="form-select rounded-pill px-3 py-2 small" required>
+                                <?php foreach ($usersList as $u): ?>
+                                    <option value="<?= $u['id'] ?>" <?= ($u['id'] == ($rem['user_id'] ?? 0)) ? 'selected' : '' ?>>
+                                        <?= htmlspecialchars($u['name'] ?: $u['phone_number']) ?> (+<?= htmlspecialchars($u['phone_number']) ?>)
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label small fw-bold text-muted">Pesan Agenda</label>
+                            <textarea name="task" class="form-control rounded-4 p-3 small" rows="2" required><?= htmlspecialchars($rem['task']) ?></textarea>
+                        </div>
+
+                        <div class="row g-2 mb-3">
+                            <div class="col-6">
+                                <label class="form-label small fw-bold text-muted">Tipe</label>
+                                <select name="schedule_mode" class="form-select rounded-pill px-3 py-2 small">
+                                    <option value="fixed" <?= ($rem['schedule_mode'] ?? 'fixed') === 'fixed' ? 'selected' : '' ?>>Request (Fixed)</option>
+                                    <option value="floating" <?= ($rem['schedule_mode'] ?? '') === 'floating' ? 'selected' : '' ?>>To-Do Fleksibel</option>
+                                    <option value="routine" <?= ($rem['schedule_mode'] ?? '') === 'routine' ? 'selected' : '' ?>>Rutinitas</option>
+                                </select>
                             </div>
-                            <div class="small mt-2">
-                                <span class="text-muted d-block">Jadwal Kirim:</span>
-                                <strong class="font-monospace text-primary"><?= date('d M Y, H:i', strtotime($rem['due_time'])) ?> WIB</strong>
+                            <div class="col-6">
+                                <label class="form-label small fw-bold text-muted">Kategori</label>
+                                <select name="category" class="form-select rounded-pill px-3 py-2 small">
+                                    <option value="personal" <?= ($rem['category'] ?? 'personal') === 'personal' ? 'selected' : '' ?>>Pribadi</option>
+                                    <option value="work" <?= ($rem['category'] ?? '') === 'work' ? 'selected' : '' ?>>Kerja</option>
+                                    <option value="health" <?= ($rem['category'] ?? '') === 'health' ? 'selected' : '' ?>>Kesehatan</option>
+                                    <option value="other" <?= ($rem['category'] ?? '') === 'other' ? 'selected' : '' ?>>Lainnya</option>
+                                </select>
                             </div>
                         </div>
 
-                        <!-- WhatsApp Bubble -->
-                        <div class="p-3 rounded-4" style="background: #EFEAE2;">
-                            <div class="bg-white p-3 rounded-3 shadow-sm border ms-auto" style="max-width: 90%; border-left: 4px solid #2563EB !important;">
-                                <div class="fw-bold mb-1 small text-primary">
-                                    <i class="fa-brands fa-whatsapp me-1"></i> ROBIN. AI - Pengingat
-                                </div>
-                                <div class="small text-dark mb-2" style="white-space: pre-wrap;">⏰ <strong>PENGINGAT WHATSAPP</strong>
+                        <div class="mb-3">
+                            <label class="form-label small fw-bold text-muted">Tanggal & Jam Jatuh Tempo (WIB)</label>
+                            <input type="datetime-local" name="due_time" class="form-control rounded-pill px-3 py-2 small font-monospace" value="<?= date('Y-m-d\TH:i', strtotime($rem['due_time'])) ?>" required>
+                        </div>
 
-📌 <strong>Agenda:</strong> <?= htmlspecialchars($rem['task']) ?>
-
-⏰ <strong>Waktu:</strong> <?= date('d M Y, H:i', strtotime($rem['due_time'])) ?> WIB</div>
-                                <div class="text-end text-muted font-monospace" style="font-size: 0.68rem;">
-                                    <?= date('H:i', strtotime($rem['due_time'])) ?> <i class="fa-solid fa-check text-muted"></i>
-                                </div>
+                        <div class="row g-2">
+                            <div class="col-6">
+                                <label class="form-label small fw-bold text-muted">Status Kirim WA</label>
+                                <select name="status" class="form-select rounded-pill px-3 py-2 small">
+                                    <option value="scheduled" <?= $rem['status'] === 'scheduled' ? 'selected' : '' ?>>Terjadwal</option>
+                                    <option value="sent" <?= $rem['status'] === 'sent' ? 'selected' : '' ?>>Terkirim</option>
+                                    <option value="cancelled" <?= $rem['status'] === 'cancelled' ? 'selected' : '' ?>>Dibatalkan</option>
+                                </select>
+                            </div>
+                            <div class="col-6">
+                                <label class="form-label small fw-bold text-muted">Progres Aktivitas</label>
+                                <select name="activity_status" class="form-select rounded-pill px-3 py-2 small">
+                                    <option value="pending" <?= ($rem['activity_status'] ?? 'pending') === 'pending' ? 'selected' : '' ?>>Pending</option>
+                                    <option value="done" <?= ($rem['activity_status'] ?? '') === 'done' ? 'selected' : '' ?>>Selesai</option>
+                                    <option value="snoozed" <?= ($rem['activity_status'] ?? '') === 'snoozed' ? 'selected' : '' ?>>Ditunda</option>
+                                    <option value="skipped" <?= ($rem['activity_status'] ?? '') === 'skipped' ? 'selected' : '' ?>>Dilewati</option>
+                                </select>
                             </div>
                         </div>
                     </div>
                     <div class="modal-footer border-top-0 pt-0">
-                        <?php if ($rem['status'] === 'scheduled'): ?>
-                            <form method="POST" action="" class="me-auto">
-                                <input type="hidden" name="action" value="send_instant">
-                                <input type="hidden" name="reminder_id" value="<?= $rem['id'] ?>">
-                                <input type="hidden" name="user_id" value="<?= $rem['user_id'] ?? 1 ?>">
-                                <input type="hidden" name="phone_number" value="<?= htmlspecialchars($rem['phone_number']) ?>">
-                                <input type="hidden" name="task" value="<?= htmlspecialchars($rem['task']) ?>">
-                                <button type="submit" class="pill-action-dark py-1 px-3" style="font-size: 0.8rem;">
-                                    <i class="fa-solid fa-paper-plane small"></i> Kirim Sekarang
-                                </button>
-                            </form>
-                        <?php endif; ?>
-                        <button type="button" class="btn btn-sm btn-light border rounded-pill px-3" data-bs-dismiss="modal">Tutup</button>
+                        <button type="button" class="btn btn-sm btn-light border rounded-pill px-3" data-bs-dismiss="modal">Batal</button>
+                        <button type="submit" class="pill-action-dark py-1 px-3" style="font-size: 0.8rem;">Simpan Perubahan</button>
                     </div>
-                </div>
+                </form>
             </div>
         </div>
+    </div>
+<?php endforeach; ?>
 
-        <!-- Modal Edit -->
-        <div class="modal fade" id="editModal<?= $rem['id'] ?>" tabindex="-1" aria-hidden="true">
-            <div class="modal-dialog modal-dialog-centered">
-                <div class="modal-content border-0 rounded-4 shadow">
-                    <form method="POST" action="">
-                        <input type="hidden" name="action" value="edit_reminder">
-                        <input type="hidden" name="reminder_id" value="<?= $rem['id'] ?>">
-                        <div class="modal-header border-bottom-0 pb-0">
-                            <h6 class="modal-title fw-bold text-dark">
-                                <i class="fa-solid fa-pen-to-square text-warning me-2"></i> Edit Jadwal #<?= $rem['id'] ?>
-                            </h6>
-                            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+<!-- Modal Dialogs for Routines -->
+<?php foreach ($allRoutines as $rt):
+    $rtDays = array_map('trim', explode(',', (string) $rt['days_of_week']));
+?>
+    <div class="modal fade" id="editRoutineModal<?= $rt['id'] ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content border-0 rounded-4 shadow">
+                <form method="POST" action="">
+                    <input type="hidden" name="action" value="edit_routine">
+                    <input type="hidden" name="routine_id" value="<?= (int) $rt['id'] ?>">
+                    <input type="hidden" name="user_id" value="<?= (int) $rt['user_id'] ?>">
+                    <div class="modal-header border-bottom-0 pb-0">
+                        <h6 class="modal-title fw-bold text-dark">Edit Rutinitas #R<?= (int) $rt['id'] ?></h6>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body p-4">
+                        <div class="mb-3">
+                            <label class="form-label small fw-bold text-muted">Nama Rutinitas</label>
+                            <input type="text" name="title" class="form-control rounded-pill px-3 py-2 small" value="<?= htmlspecialchars($rt['title']) ?>" required>
                         </div>
-                        <div class="modal-body p-4">
-                            <div class="mb-3">
-                                <label class="form-label small fw-bold text-muted">Penerima WhatsApp</label>
-                                <select name="user_id" class="form-select rounded-pill px-3 py-2 small" required>
-                                    <?php if (!empty($usersList)): ?>
-                                        <?php foreach ($usersList as $u): ?>
-                                            <option value="<?= $u['id'] ?>" <?= ($u['id'] == ($rem['user_id'] ?? 0)) ? 'selected' : '' ?>>
-                                                <?= htmlspecialchars($u['name'] ?: $u['phone_number']) ?> (+<?= htmlspecialchars($u['phone_number']) ?>)
-                                            </option>
-                                        <?php endforeach; ?>
-                                    <?php else: ?>
-                                        <option value="1" selected><?= htmlspecialchars($rem['user_name'] ?: 'User') ?> (+<?= htmlspecialchars($rem['phone_number']) ?>)</option>
-                                    <?php endif; ?>
-                                </select>
+                        <div class="row g-2 mb-3">
+                            <div class="col-6">
+                                <label class="form-label small fw-bold text-muted">Jam Trigger (WIB)</label>
+                                <input type="time" name="trigger_time" class="form-control rounded-pill px-3 py-2 small font-monospace" value="<?= substr((string) $rt['trigger_time'], 0, 5) ?>" required>
                             </div>
-
-                            <div class="mb-3">
-                                <label class="form-label small fw-bold text-muted">Pesan Agenda</label>
-                                <textarea name="task" class="form-control rounded-4 p-3 small" rows="3" required><?= htmlspecialchars($rem['task']) ?></textarea>
-                            </div>
-
-                            <div class="mb-3">
-                                <label class="form-label small fw-bold text-muted">Tanggal & Jam Jatuh Tempo (WIB)</label>
-                                <input type="datetime-local" name="due_time" class="form-control rounded-pill px-3 py-2 small font-monospace" value="<?= date('Y-m-d\TH:i', strtotime($rem['due_time'])) ?>" required>
-                            </div>
-
-                            <div class="mb-3">
-                                <label class="form-label small fw-bold text-muted">Status</label>
-                                <select name="status" class="form-select rounded-pill px-3 py-2 small">
-                                    <option value="scheduled" <?= $rem['status'] === 'scheduled' ? 'selected' : '' ?>>Menunggu Jam (Scheduled)</option>
-                                    <option value="sent" <?= $rem['status'] === 'sent' ? 'selected' : '' ?>>Terkirim (Sent)</option>
-                                    <option value="cancelled" <?= $rem['status'] === 'cancelled' ? 'selected' : '' ?>>Dibatalkan (Cancelled)</option>
+                            <div class="col-6">
+                                <label class="form-label small fw-bold text-muted">Kategori</label>
+                                <select name="category" class="form-select rounded-pill px-3 py-2 small">
+                                    <option value="health" <?= $rt['category'] === 'health' ? 'selected' : '' ?>>Kesehatan</option>
+                                    <option value="work" <?= $rt['category'] === 'work' ? 'selected' : '' ?>>Kerja</option>
+                                    <option value="personal" <?= $rt['category'] === 'personal' ? 'selected' : '' ?>>Pribadi</option>
+                                    <option value="other" <?= $rt['category'] === 'other' ? 'selected' : '' ?>>Lainnya</option>
                                 </select>
                             </div>
                         </div>
-                        <div class="modal-footer border-top-0 pt-0">
-                            <button type="button" class="btn btn-sm btn-light border rounded-pill px-3" data-bs-dismiss="modal">Batal</button>
-                            <button type="submit" class="pill-action-dark py-1 px-3" style="font-size: 0.8rem;">Simpan Perubahan</button>
+                        <div class="mb-3">
+                            <label class="form-label small fw-bold text-muted">Pola Hari</label>
+                            <select name="schedule_type" class="form-select rounded-pill px-3 py-2 small">
+                                <option value="daily" <?= $rt['schedule_type'] === 'daily' ? 'selected' : '' ?>>Setiap Hari</option>
+                                <option value="weekdays" <?= $rt['schedule_type'] === 'weekdays' ? 'selected' : '' ?>>Senin - Jumat</option>
+                                <option value="weekends" <?= $rt['schedule_type'] === 'weekends' ? 'selected' : '' ?>>Sabtu - Minggu</option>
+                                <option value="custom" <?= $rt['schedule_type'] === 'custom' ? 'selected' : '' ?>>Custom</option>
+                            </select>
                         </div>
-                    </form>
-                </div>
+                        <div class="mb-2">
+                            <label class="form-label small fw-bold text-muted d-block">Hari (Jika Custom)</label>
+                            <div class="d-flex flex-wrap gap-1">
+                                <?php
+                                $dayOpts = [1 => 'Sn', 2 => 'Sl', 3 => 'Rb', 4 => 'Km', 5 => 'Jm', 6 => 'Sb', 7 => 'Mg'];
+                                foreach ($dayOpts as $num => $lbl):
+                                ?>
+                                    <div>
+                                        <input type="checkbox" class="d-none day-check-input" id="erday<?= $rt['id'] ?>_<?= $num ?>" name="days[]" value="<?= $num ?>" <?= in_array((string) $num, $rtDays, true) ? 'checked' : '' ?>>
+                                        <label class="day-pill-check" for="erday<?= $rt['id'] ?>_<?= $num ?>"><?= $lbl ?></label>
+                                    </div>
+                                <?php endforeach; ?>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="modal-footer border-top-0 pt-0">
+                        <button type="button" class="btn btn-sm btn-light border rounded-pill px-3" data-bs-dismiss="modal">Batal</button>
+                        <button type="submit" class="pill-action-dark py-1 px-3" style="font-size: 0.8rem;">Simpan Perubahan</button>
+                    </div>
+                </form>
             </div>
         </div>
-    <?php endforeach; ?>
-<?php endif; ?>
+    </div>
+<?php endforeach; ?>
+
+<script>
+function switchCreatorMode(mode) {
+    const formFlex = document.getElementById('formFlexible');
+    const formRoutine = document.getElementById('formRoutine');
+    const btnFlex = document.getElementById('btnModeFlexible');
+    const btnRoutine = document.getElementById('btnModeRoutine');
+
+    if (mode === 'routine') {
+        formFlex.style.display = 'none';
+        formRoutine.style.display = 'block';
+        btnFlex.classList.remove('active');
+        btnRoutine.classList.add('active');
+    } else {
+        formFlex.style.display = 'block';
+        formRoutine.style.display = 'none';
+        btnRoutine.classList.remove('active');
+        btnFlex.classList.add('active');
+    }
+}
+
+function toggleCustomDays() {
+    const type = document.getElementById('routineScheduleType').value;
+    document.getElementById('customDaysWrap').style.display = (type === 'custom') ? 'block' : 'none';
+}
+
+function toggleFlexTimeRequired() {
+    const mode = document.getElementById('flexModeSelect').value;
+    const dueInput = document.getElementById('flexDueInput');
+    const dueLabel = document.getElementById('flexDueLabel');
+    if (mode === 'floating') {
+        dueInput.required = false;
+        dueLabel.textContent = 'Target Perkiraan Waktu (Opsional)';
+    } else {
+        dueInput.required = true;
+        dueLabel.textContent = 'Tanggal & Jam Pengiriman (WIB)';
+    }
+}
+
+function switchPanelTab(tab) {
+    const panelAgenda = document.getElementById('panelAgenda');
+    const panelRoutines = document.getElementById('panelRoutines');
+    const btnAgenda = document.getElementById('tabBtnAgenda');
+    const btnRoutines = document.getElementById('tabBtnRoutines');
+    const filters = document.getElementById('agendaFilters');
+
+    if (tab === 'routines') {
+        panelAgenda.style.display = 'none';
+        panelRoutines.style.display = 'block';
+        filters.style.display = 'none';
+        btnAgenda.classList.remove('active');
+        btnRoutines.classList.add('active');
+    } else {
+        panelAgenda.style.display = 'block';
+        panelRoutines.style.display = 'none';
+        filters.style.display = 'flex';
+        btnRoutines.classList.remove('active');
+        btnAgenda.classList.add('active');
+    }
+}
+</script>
 
 <?php require_once __DIR__ . '/footer.php'; ?>

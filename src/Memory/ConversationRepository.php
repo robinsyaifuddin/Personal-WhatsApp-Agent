@@ -151,17 +151,20 @@ class ConversationRepository
     }
 
     /**
-     * Get messages untuk conversation
+     * Get messages terbaru untuk conversation (diambil terbaru dulu lalu diurutkan kronologis ASC)
      */
     public function getMessages(int $conversationId, int $limit = 50): array
     {
         $pdo = $this->db->getConnection();
         
         $stmt = $pdo->prepare("
-            SELECT * FROM messages 
-            WHERE conversation_id = :conversation_id
-            ORDER BY created_at ASC
-            LIMIT :limit
+            SELECT * FROM (
+                SELECT * FROM messages 
+                WHERE conversation_id = :conversation_id
+                ORDER BY id DESC
+                LIMIT :limit
+            ) AS recent_messages
+            ORDER BY id ASC
         ");
         
         $stmt->bindValue(':conversation_id', $conversationId, PDO::PARAM_INT);
@@ -179,7 +182,8 @@ class ConversationRepository
         $messages = $this->getMessages($conversationId);
         
         $history = [];
-        $lastAssistantContent = '';
+        $lastRole = '';
+        $lastContent = '';
         foreach ($messages as $message) {
             $content = trim($message['content']);
 
@@ -188,13 +192,12 @@ class ConversationRepository
                 continue;
             }
 
-            // Filter out consecutive repeated assistant responses to prevent LLM history loop
-            if ($message['role'] === 'assistant') {
-                if (!empty($lastAssistantContent) && $content === $lastAssistantContent) {
-                    continue;
-                }
-                $lastAssistantContent = $content;
+            // Filter out consecutive duplicate responses/messages to prevent LLM loop
+            if ($message['role'] === $lastRole && $content === $lastContent) {
+                continue;
             }
+            $lastRole = $message['role'];
+            $lastContent = $content;
 
             $history[] = [
                 'role' => $message['role'],
