@@ -632,6 +632,53 @@ $currentPage = basename($_SERVER['PHP_SELF']);
         @media (max-width: 992px) {
             .content-body { padding: 18px 14px; }
         }
+
+        @media (max-width: 768px) {
+            .app-topbar {
+                padding: 0 14px;
+                height: 60px;
+                gap: 10px;
+            }
+            .search-pill-box {
+                width: 100%;
+                max-width: 210px;
+                padding: 7px 12px;
+            }
+            .topbar-actions {
+                gap: 8px;
+                flex-shrink: 0;
+            }
+            .content-body {
+                padding: 16px 14px 36px;
+            }
+            .oripio-card {
+                padding: 16px;
+                border-radius: 16px;
+            }
+            .oripio-table td {
+                padding: 10px 12px;
+                font-size: 0.8rem;
+            }
+        }
+
+        @media (max-width: 576px) {
+            .search-pill-box {
+                max-width: 155px;
+            }
+            .content-body h2 {
+                font-size: 1.4rem !important;
+            }
+            .pill-date-btn, .pill-action-dark {
+                padding: 7px 13px;
+                font-size: 0.78rem;
+            }
+            .btn-send-money, .btn-request-money {
+                padding: 9px 14px;
+                font-size: 0.8rem;
+                flex: 1;
+                justify-content: center;
+            }
+        }
     </style>
 </head>
 <body class="sidebar-closed">
@@ -700,11 +747,11 @@ $currentPage = basename($_SERVER['PHP_SELF']);
 
                 <div class="dropdown">
                     <a href="#" class="topbar-user text-decoration-none dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">
-                        <img src="https://images.unsplash.com/photo-1534528741775-53994a69daeb?q=80&w=200&auto=format&fit=crop" class="user-avatar-circle" alt="User">
+                        <img src="../favicon-clean.png" class="user-avatar-circle" alt="Robin" style="object-fit: contain; background: #ffffff; padding: 3px;">
                         <i class="fa-solid fa-chevron-down text-muted" style="font-size: 0.7rem;"></i>
                     </a>
                     <ul class="dropdown-menu dropdown-menu-end shadow-sm border border-light-subtle rounded-3 p-2 mt-2" style="font-size: 0.85rem; min-width: 170px;">
-                        <li><span class="dropdown-header small text-muted">Sajibur Rahman</span></li>
+                        <li><span class="dropdown-header small text-muted">Robin</span></li>
                         <li><hr class="dropdown-divider my-1"></li>
                         <li><a class="dropdown-item rounded-2 py-2 text-danger fw-semibold d-flex align-items-center gap-2" href="logout.php"><i class="fa-solid fa-arrow-right-from-bracket text-danger"></i> Log out</a></li>
                     </ul>

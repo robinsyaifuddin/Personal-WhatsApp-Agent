@@ -201,11 +201,11 @@ if (empty($dates)) {
     </div>
 <?php endif; ?>
 
-<!-- Welcome & Top Bar Actions (Exact Oripio: Welcome back Sajibur Rahman | Sun, 12 June 2026 | Export) -->
+<!-- Welcome & Top Bar Actions -->
 <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
     <div>
         <h2 class="fw-extrabold mb-1" style="font-size: 1.85rem; letter-spacing: -0.03em; color: var(--text-heading);">
-            Welcome back Sajibur Rahman
+            Welcome back Robin
         </h2>
         <p class="text-muted mb-0" style="font-size: 0.88rem;">Monitor and control what happens with your money today for financial health.</p>
     </div>
