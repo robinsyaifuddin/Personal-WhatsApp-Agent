@@ -11,9 +11,12 @@ date_default_timezone_set('Asia/Jakarta');
 require_once __DIR__ . '/../vendor/autoload.php';
 
 use ROBSCORS\Memory\DatabaseConnection;
+use ROBSCORS\Memory\SettingsRepository;
 use ROBSCORS\Reminder\ReminderRepository;
 use ROBSCORS\Reminder\ReminderEngine;
+use ROBSCORS\WhatsApp\QuotaGuard;
 use ROBSCORS\WhatsApp\WhatsAppAdapterFactory;
+use ROBSCORS\WhatsApp\Adapters\GreenApiAdapter;
 use ROBSCORS\Agent\Logger;
 
 $isCli = (php_sapi_name() === 'cli');
@@ -33,6 +36,13 @@ try {
     $db = new DatabaseConnection($dbConfig);
     $reminderRepo = new ReminderRepository($db);
     $whatsappAdapter = WhatsAppAdapterFactory::create($waConfig);
+
+    $settingsRepo = new SettingsRepository($db);
+    $dynamicSettings = $settingsRepo->getAll(1);
+    $quotaGuard = QuotaGuard::fromConfigAndSettings($waConfig, $dynamicSettings);
+    if ($whatsappAdapter instanceof GreenApiAdapter) {
+        $whatsappAdapter->setAllowedPhones($quotaGuard->getAllowedNumbers(), $quotaGuard->isStrict());
+    }
 
     $logger = null;
     if ($agentConfig['logging']['enabled'] ?? false) {

@@ -37,11 +37,20 @@ class WhatsAppAdapterFactory
 
             case 'green-api':
             case 'greenapi':
-                return new GreenApiAdapter(
+                $adapter = new GreenApiAdapter(
                     $config['green_api']['id_instance'] ?? '',
                     $config['green_api']['api_token'] ?? '',
                     $config['green_api']['host'] ?? 'https://api.green-api.com'
                 );
+                if (!empty($config['strict_quota_guard'])) {
+                    $guard = new QuotaGuard(
+                        $config['owner_phone'] ?? '62887437525303',
+                        $config['test_phone'] ?? '',
+                        true
+                    );
+                    $adapter->setAllowedPhones($guard->getAllowedNumbers(), true);
+                }
+                return $adapter;
 
             default:
                 throw new \Exception("Unknown WhatsApp provider: {$provider}");

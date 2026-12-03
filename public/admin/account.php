@@ -4,7 +4,40 @@ date_default_timezone_set('Asia/Jakarta');
 require_once __DIR__ . '/header.php';
 require_once __DIR__ . '/../../vendor/autoload.php';
 
+use ROBSCORS\Memory\DatabaseConnection;
+use ROBSCORS\Memory\SettingsRepository;
 use ROBSCORS\WhatsApp\Adapters\GreenApiAdapter;
+
+$alertMessage = '';
+$alertType = 'info';
+
+// Handle update credentials ke Database terlebih dahulu sebelum adapter diinisialisasi
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'update_credentials') {
+    $newId = trim($_POST['green_api_id_instance'] ?? '');
+    $newToken = trim($_POST['green_api_token_instance'] ?? '');
+    $newHost = rtrim(trim($_POST['green_api_host'] ?? 'https://api.green-api.com'), '/');
+
+    if ($newId !== '' && $newToken !== '') {
+        try {
+            $dbConfig = require __DIR__ . '/../../config/database.php';
+            $db = new DatabaseConnection($dbConfig);
+            $settingsRepo = new SettingsRepository($db);
+            $settingsRepo->setMultiple([
+                'green_api_id_instance' => $newId,
+                'green_api_token_instance' => $newToken,
+                'green_api_host' => $newHost ?: 'https://api.green-api.com',
+            ], 1);
+            $alertMessage = "Berhasil: Kredensial GREEN-API diperbarui ke Instance {$newId} (tersimpan di database).";
+            $alertType = "success";
+        } catch (\Throwable $e) {
+            $alertMessage = "Gagal menyimpan kredensial ke database: " . $e->getMessage();
+            $alertType = "danger";
+        }
+    } else {
+        $alertMessage = "Harap isi ID Instance dan API Token Instance.";
+        $alertType = "warning";
+    }
+}
 
 $waConfig = require __DIR__ . '/../../config/whatsapp.php';
 $greenApiConfig = $waConfig['green_api'] ?? [];
@@ -14,9 +47,6 @@ $apiToken = $greenApiConfig['api_token'] ?? '';
 $host = $greenApiConfig['host'] ?? 'https://api.green-api.com';
 
 $adapter = new GreenApiAdapter($idInstance, $apiToken, $host);
-
-$alertMessage = '';
-$alertType = 'info';
 
 // Process Actions (POST)
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -151,7 +181,7 @@ $qrData = $qrRes['data'] ?? [];
                     <?php endif; ?>
                 </div>
 
-                <!-- Credential Info -->
+                <!-- Credential Info & Quick Update -->
                 <div class="mb-3">
                     <div class="d-flex justify-content-between py-2 border-bottom">
                         <span class="text-muted small">Host Gateway:</span>
@@ -161,11 +191,26 @@ $qrData = $qrRes['data'] ?? [];
                         <span class="text-muted small">ID Instance:</span>
                         <span class="font-mono small fw-semibold text-dark"><?= htmlspecialchars($idInstance ?: '-') ?></span>
                     </div>
-                    <div class="d-flex justify-content-between py-2">
+                    <div class="d-flex justify-content-between py-2 border-bottom">
                         <span class="text-muted small">API Token:</span>
                         <span class="font-mono small fw-semibold text-dark"><?= $apiToken ? substr($apiToken, 0, 6) . '...' . substr($apiToken, -4) : '-' ?></span>
                     </div>
                 </div>
+
+                <form method="POST" action="" class="p-3 bg-light rounded-4 border mb-3">
+                    <input type="hidden" name="action" value="update_credentials">
+                    <div class="fw-bold small text-dark mb-2">Ganti Instance / Token Green-API</div>
+                    <div class="mb-2">
+                        <input type="text" name="green_api_id_instance" class="form-control form-control-sm font-mono" placeholder="idInstance (misal: 710522822848)" value="<?= htmlspecialchars($idInstance) ?>" required>
+                    </div>
+                    <div class="mb-2">
+                        <input type="text" name="green_api_token_instance" class="form-control form-control-sm font-mono" placeholder="apiTokenInstance baru" required>
+                    </div>
+                    <div class="mb-2">
+                        <input type="url" name="green_api_host" class="form-control form-control-sm font-mono" placeholder="https://7105.api.greenapi.com" value="<?= htmlspecialchars($host) ?>" required>
+                    </div>
+                    <button type="submit" class="btn btn-sm btn-dark w-100 fw-semibold">Simpan Instance Baru</button>
+                </form>
             </div>
 
             <!-- Action Buttons -->

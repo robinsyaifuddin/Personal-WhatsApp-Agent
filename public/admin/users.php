@@ -91,13 +91,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } catch (\Exception $e) {
             $errorMessage = 'Gagal mengubah status whitelist: ' . $e->getMessage();
         }
+    } elseif ($action === 'save_test_phone') {
+        try {
+            $settingsRepo = new \ROBSCORS\Memory\SettingsRepository($db);
+            $rawTest = trim($_POST['test_phone_number'] ?? '');
+            $normalizedTest = \ROBSCORS\WhatsApp\QuotaGuard::normalize($rawTest);
+            $settingsRepo->set(1, 'test_phone_number', $normalizedTest);
+            $successMessage = $normalizedTest !== ''
+                ? "Nomor Test (Slot #2) disimpan: {$normalizedTest}. Bot hanya melayani Owner + {$normalizedTest}."
+                : 'Nomor Test dikosongkan. Bot kini hanya melayani nomor Owner utama saja.';
+        } catch (\Exception $e) {
+            $errorMessage = 'Gagal menyimpan nomor test: ' . $e->getMessage();
+        }
     }
 }
 
-// Fetch current whitelist setting
+// Fetch current whitelist & QuotaGuard settings
+$waConfig = require __DIR__ . '/../../config/whatsapp.php';
 $settingsRepo = new \ROBSCORS\Memory\SettingsRepository($db);
 $currentSettings = $settingsRepo->getAll(1);
 $isWhitelistActive = ($currentSettings['enable_user_whitelist'] ?? '1') !== '0' && ($currentSettings['enable_user_whitelist'] ?? 'true') !== 'false';
+$quotaGuard = \ROBSCORS\WhatsApp\QuotaGuard::fromConfigAndSettings($waConfig, $currentSettings);
 
 // Search and filter
 $search = trim($_GET['search'] ?? '');
@@ -174,14 +188,27 @@ if (isset($_GET['view_id'])) {
     </div>
 </div>
 
-<div class="alert <?= $isWhitelistActive ? 'alert-info border-info' : 'alert-warning border-warning' ?> d-flex align-items-center rounded-4 shadow-sm mb-4" role="alert">
-    <i class="fa-solid <?= $isWhitelistActive ? 'fa-shield-halved text-info' : 'fa-triangle-exclamation text-warning' ?> fs-3 me-3"></i>
-    <div>
-        <strong>GREEN-API Quota Shield (<?=$isWhitelistActive ? 'Aktif' : 'Nonaktif'?>):</strong> 
-        <?= $isWhitelistActive 
-            ? 'Hanya pengguna terdaftar di tabel bawah ini yang diizinkan berinteraksi dengan AI Bot. Nomor asing yang tidak terdaftar akan otomatis diabaikan tanpa menghabiskan kuota 3 chat GREEN-API.' 
-            : 'Mode proteksi mati. Semua nomor asing yang mengirim pesan akan otomatis dimasukkan ke database dan dapat mengonsumsi kuota 3 chat GREEN-API Anda.' ?>
+<div class="alert <?= $isWhitelistActive ? 'alert-info border-info' : 'alert-warning border-warning' ?> rounded-4 shadow-sm mb-4" role="alert">
+    <div class="d-flex align-items-center mb-3">
+        <i class="fa-solid <?= $isWhitelistActive ? 'fa-shield-halved text-info' : 'fa-triangle-exclamation text-warning' ?> fs-3 me-3"></i>
+        <div>
+            <strong>GREEN-API Strict Quota Guard (<?= $quotaGuard->isStrict() ? 'Aktif — Maks 1 Owner + 1 Test' : 'Nonaktif' ?>):</strong>
+            Bot hanya menerima &amp; mengirim ke Owner <code><?= htmlspecialchars($quotaGuard->getOwnerPhone()) ?></code>
+            <?= $quotaGuard->getTestPhone() !== '' ? 'dan Nomor Test <code>' . htmlspecialchars($quotaGuard->getTestPhone()) . '</code>' : '(Nomor Test belum diisi)' ?>.
+            Semua grup &amp; nomor lain otomatis diblokir agar kuota 3 chat/bulan Green-API aman.
+        </div>
     </div>
+    <form method="POST" action="" class="row g-2 align-items-center">
+        <input type="hidden" name="action" value="save_test_phone">
+        <div class="col-md-5">
+            <input type="text" class="form-control form-control-sm font-monospace" name="test_phone_number"
+                   placeholder="1 Nomor Test Opsional (misal: 6281234567890, kosongkan jika tidak perlu)"
+                   value="<?= htmlspecialchars($quotaGuard->getTestPhone()) ?>">
+        </div>
+        <div class="col-md-auto">
+            <button type="submit" class="btn btn-sm btn-dark fw-semibold">Simpan Slot Nomor Test</button>
+        </div>
+    </form>
 </div>
 
 <?php if ($successMessage): ?>

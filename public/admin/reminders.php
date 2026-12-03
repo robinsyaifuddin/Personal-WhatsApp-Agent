@@ -24,6 +24,11 @@ try {
     $pdo = $db->getConnection();
     $reminderRepo = new ReminderRepository($db);
     $dbConnected = true;
+    $settingsRepo = new \ROBSCORS\Memory\SettingsRepository($db);
+    $quotaGuard = \ROBSCORS\WhatsApp\QuotaGuard::fromConfigAndSettings($waConfig, $settingsRepo->getAll(1));
+    if ($whatsappAdapter instanceof \ROBSCORS\WhatsApp\Adapters\GreenApiAdapter) {
+        $whatsappAdapter->setAllowedPhones($quotaGuard->getAllowedNumbers(), $quotaGuard->isStrict());
+    }
 } catch (\Throwable $e) {
     $dbConnected = false;
 }

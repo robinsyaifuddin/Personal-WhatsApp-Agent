@@ -2,6 +2,7 @@
 
 namespace ROBSCORS\WhatsApp\Adapters;
 
+use ROBSCORS\WhatsApp\QuotaGuard;
 use ROBSCORS\WhatsApp\WhatsAppAdapterInterface;
 
 /**
@@ -13,6 +14,8 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
     private string $idInstance;
     private string $apiTokenInstance;
     private string $host;
+    private array $allowedPhones = [];
+    private bool $strictQuotaGuard = false;
 
     public function __construct(string $idInstance = '', string $apiTokenInstance = '', string $host = 'https://api.green-api.com')
     {
@@ -28,6 +31,59 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
     }
 
     /**
+     * Atur daftar nomor yang diizinkan menerima pesan keluar (Quota Guard)
+     */
+    public function setAllowedPhones(array $phones, bool $strict = true): void
+    {
+        $normalized = [];
+        foreach ($phones as $p) {
+            $n = QuotaGuard::normalize((string) $p);
+            if ($n !== '' && !str_contains($n, '@g.us') && !str_contains($n, '@broadcast')) {
+                $normalized[] = $n;
+            }
+        }
+        $this->allowedPhones = array_values(array_unique($normalized));
+        $this->strictQuotaGuard = $strict;
+    }
+
+    /**
+     * Validasi penerima sebelum mengirim request ke Green-API agar kuota tidak bocor ke nomor asing/grup
+     */
+    private function checkOutboundAllowed(string $to): ?array
+    {
+        if (!$this->strictQuotaGuard) {
+            return null;
+        }
+
+        $normalized = QuotaGuard::normalize($to);
+        if ($normalized === '' || str_contains($normalized, '@g.us') || str_contains($normalized, '@broadcast')) {
+            return [
+                'success' => false,
+                'message_id' => null,
+                'error' => "Diblokir QuotaGuard: chat grup/broadcast ({$to}) tidak diizinkan.",
+            ];
+        }
+
+        if (str_contains($normalized, '@lid') && $this->isReady()) {
+            $contactInfo = $this->getContactInfo($normalized);
+            $rawPhone = $contactInfo['data']['phoneNumber'] ?? '';
+            if (!empty($rawPhone)) {
+                $normalized = QuotaGuard::normalize($rawPhone);
+            }
+        }
+
+        if (!in_array($normalized, $this->allowedPhones, true)) {
+            return [
+                'success' => false,
+                'message_id' => null,
+                'error' => "Diblokir QuotaGuard: nomor {$to} tidak masuk daftar izin (hanya nomor owner + 1 nomor test).",
+            ];
+        }
+
+        return null;
+    }
+
+    /**
      * Kirim pesan WhatsApp melalui Green-API endpoint POST /waInstance{idInstance}/sendMessage/{apiTokenInstance}
      */
     public function sendMessage(string $to, string $text): array
@@ -38,6 +94,10 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
                 'message_id' => null,
                 'error' => 'Green-API belum dikonfigurasi. Harap isi GREEN_API_ID_INSTANCE dan GREEN_API_TOKEN_INSTANCE di file .env',
             ];
+        }
+
+        if ($blocked = $this->checkOutboundAllowed($to)) {
+            return $blocked;
         }
 
         $chatId = $this->formatChatId($to);
@@ -117,10 +177,11 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
             return null;
         }
 
-        // Jika event outgoingMessageReceived dari HP sendiri, pastikan bukan pesan otomatis
+        // Jika event outgoingMessageReceived dari HP sendiri, hanya proses Self-Chat (chatId === wid instance)
         if ($typeWebhook === 'outgoingMessageReceived') {
-            // Abaikan jika tidak ada pengirim spesifik atau jika dikirim via API
-            if (empty($payload['senderData']['chatId'])) {
+            $instanceWid = $payload['instanceData']['wid'] ?? '';
+            $chatIdOut = $payload['senderData']['chatId'] ?? '';
+            if (empty($chatIdOut) || empty($instanceWid) || $chatIdOut !== $instanceWid) {
                 return null;
             }
         }
@@ -156,7 +217,7 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
         }
 
         $rawChatId = $senderData['chatId'] ?? $senderData['sender'] ?? '';
-        if (empty($rawChatId)) {
+        if (empty($rawChatId) || str_contains($rawChatId, '@g.us') || str_contains($rawChatId, '@broadcast')) {
             return null;
         }
 
@@ -203,7 +264,7 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
      */
     public function sendTypingPresence(string $to): void
     {
-        if (!$this->isReady() || !self::$presenceSupported) {
+        if (!$this->isReady() || !self::$presenceSupported || $this->checkOutboundAllowed($to) !== null) {
             return;
         }
 
@@ -319,6 +380,9 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
 
     public function sendPoll(string $to, string $message, array $options, bool $multipleAnswers = false): array
     {
+        if ($blocked = $this->checkOutboundAllowed($to)) {
+            return $blocked;
+        }
         $formattedOptions = [];
         foreach ($options as $opt) {
             if (!empty(trim($opt))) {
@@ -336,6 +400,9 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
 
     public function sendFileByUrl(string $to, string $urlFile, string $fileName = 'file', string $caption = ''): array
     {
+        if ($blocked = $this->checkOutboundAllowed($to)) {
+            return $blocked;
+        }
         $payload = [
             'chatId' => $this->formatChatId($to),
             'urlFile' => $urlFile,
@@ -347,6 +414,9 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
 
     public function sendLocation(string $to, float $latitude, float $longitude, string $name = '', string $address = ''): array
     {
+        if ($blocked = $this->checkOutboundAllowed($to)) {
+            return $blocked;
+        }
         $payload = [
             'chatId' => $this->formatChatId($to),
             'latitude' => $latitude,
@@ -359,6 +429,9 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
 
     public function sendContact(string $to, array $contact): array
     {
+        if ($blocked = $this->checkOutboundAllowed($to)) {
+            return $blocked;
+        }
         $payload = [
             'chatId' => $this->formatChatId($to),
             'contact' => $contact,
@@ -368,6 +441,9 @@ class GreenApiAdapter implements WhatsAppAdapterInterface
 
     public function forwardMessages(string $to, string $fromChatId, array $messageIds): array
     {
+        if ($blocked = $this->checkOutboundAllowed($to)) {
+            return $blocked;
+        }
         $payload = [
             'chatId' => $this->formatChatId($to),
             'chatIdFrom' => $this->formatChatId($fromChatId),

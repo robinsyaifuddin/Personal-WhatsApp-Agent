@@ -120,12 +120,33 @@ try {
     $db = new DatabaseConnection($dbConfig);
     $pdo = $db->getConnection();
 
-    // Read Dynamic Settings untuk fitur Whitelist
+    // Read Dynamic Settings untuk fitur Whitelist & QuotaGuard
     $settingsRepo = new \ROBSCORS\Memory\SettingsRepository($db);
     $dynamicSettings = $settingsRepo->getAll(1);
-    $enableWhitelist = ($dynamicSettings['enable_user_whitelist'] ?? '1') !== '0' && ($dynamicSettings['enable_user_whitelist'] ?? 'true') !== 'false';
+
+    $quotaGuard = \ROBSCORS\WhatsApp\QuotaGuard::fromConfigAndSettings($waConfig, $dynamicSettings);
+    if ($whatsappAdapter instanceof \ROBSCORS\WhatsApp\Adapters\GreenApiAdapter) {
+        $whatsappAdapter->setAllowedPhones($quotaGuard->getAllowedNumbers(), $quotaGuard->isStrict());
+    }
 
     $normalizedSenderPhone = \ROBSCORS\Memory\UserRepository::normalizePhoneNumber($phoneNumber);
+
+    // Strict Quota Guard: hanya layani 1 nomor owner utama + maks 1 nomor test (tolak semua grup/nomor lain)
+    if (!$quotaGuard->isAllowed($normalizedSenderPhone)) {
+        file_put_contents(
+            $logFile,
+            "[" . date('Y-m-d H:i:s') . "] REJECTED (QUOTA GUARD): Nomor {$phoneNumber} (Normalized: {$normalizedSenderPhone}) tidak masuk daftar izin (Owner: {$quotaGuard->getOwnerPhone()}" . ($quotaGuard->getTestPhone() ? ", Test: {$quotaGuard->getTestPhone()}" : "") . ")." . PHP_EOL . PHP_EOL,
+            FILE_APPEND
+        );
+        http_response_code(200);
+        echo json_encode([
+            'status' => 'ignored',
+            'reason' => 'Diblokir QuotaGuard: bot hanya melayani nomor owner dan maksimal 1 nomor test.',
+        ]);
+        exit;
+    }
+
+    $enableWhitelist = ($dynamicSettings['enable_user_whitelist'] ?? '1') !== '0' && ($dynamicSettings['enable_user_whitelist'] ?? 'true') !== 'false';
 
     if ($enableWhitelist) {
         $cleanPhoneDigits = preg_replace('/[^\d]/', '', $phoneNumber);
@@ -144,7 +165,8 @@ try {
         ]);
         $allowedUser = $stmtAuthCheck->fetch(\PDO::FETCH_ASSOC);
 
-        if (!$allowedUser) {
+        // Jika nomor adalah test_phone_number yang dikonfigurasi di QuotaGuard, izinkan walau belum ada di tabel users
+        if (!$allowedUser && $quotaGuard->getTestPhone() !== $normalizedSenderPhone) {
             file_put_contents(
                 $logFile, 
                 "[" . date('Y-m-d H:i:s') . "] REJECTED (UNAUTHORIZED): Nomor {$phoneNumber} (Normalized: {$normalizedSenderPhone}) tidak terdaftar di database users." . PHP_EOL . PHP_EOL, 

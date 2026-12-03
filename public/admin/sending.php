@@ -19,6 +19,9 @@ $adapter = new GreenApiAdapter($idInstance, $apiToken, $host);
 $dbConfig = require __DIR__ . '/../../config/database.php';
 $db = new DatabaseConnection($dbConfig);
 $pdo = $db->getConnection();
+$settingsRepo = new \ROBSCORS\Memory\SettingsRepository($db);
+$quotaGuard = \ROBSCORS\WhatsApp\QuotaGuard::fromConfigAndSettings($waConfig, $settingsRepo->getAll(1));
+$adapter->setAllowedPhones($quotaGuard->getAllowedNumbers(), $quotaGuard->isStrict());
 
 // Fetch users from database for quick contact picker UX
 $usersList = $pdo->query("SELECT phone_number, name FROM users WHERE tenant_id = 1 ORDER BY id DESC LIMIT 50")->fetchAll(PDO::FETCH_ASSOC);
