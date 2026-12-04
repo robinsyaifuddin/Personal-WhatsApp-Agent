@@ -481,6 +481,10 @@ class AgentCore
         // Hapus bocoran catatan kurung seperti (nah, tanpa emoji) atau (catatan: ...)
         $clean = preg_replace('/\((?:nah,?\s*)?tanpa emoji.*?\)/i', '', $clean);
         $clean = preg_replace('/\([^\)]*?emoji[^\)]*?\)/i', '', $clean);
+
+        // Jaga konsistensi kata ganti aku-km (cegah kebocoran 'lo'/'lu' sebagai kata ganti)
+        $clean = preg_replace('/\blo\b/i', 'km', $clean);
+        $clean = preg_replace('/\boke km\b/i', 'oke bin', $clean);
         
         // Rapikan spasi dan baris baru berlebih tanpa merusak jeda chat WA yang natural
         $clean = str_replace("\r\n", "\n", $clean);
