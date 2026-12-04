@@ -359,8 +359,8 @@ $currentPage = basename($_SERVER['PHP_SELF']);
 
         .search-pill-box:focus-within {
             background: #FFFFFF;
-            border-color: #93C5FD;
-            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.08);
+            border-color: #CBD5E1;
+            box-shadow: none;
             width: 520px;
         }
 
@@ -634,6 +634,13 @@ $currentPage = basename($_SERVER['PHP_SELF']);
         }
 
         @media (max-width: 768px) {
+            .app-sidebar,
+            .sidebar-backdrop {
+                display: none !important;
+            }
+            .app-main {
+                margin-left: 0 !important;
+            }
             .app-topbar {
                 padding: 0 14px;
                 height: 60px;
@@ -649,11 +656,28 @@ $currentPage = basename($_SERVER['PHP_SELF']);
                 flex-shrink: 0;
             }
             .content-body {
-                padding: 16px 14px 36px;
+                padding: 16px 14px 92px;
             }
             .oripio-card {
                 padding: 16px;
                 border-radius: 16px;
+            }
+            .stat-ring-card {
+                padding: 10px 6px !important;
+                border-radius: 14px !important;
+                gap: 6px !important;
+                height: 100%;
+            }
+            .stat-ring-circle {
+                width: 36px !important;
+                height: 36px !important;
+                font-size: 0.72rem !important;
+                border-width: 2px !important;
+            }
+            .stat-ring-label {
+                font-size: 0.64rem !important;
+                line-height: 1.2 !important;
+                text-align: center;
             }
             .oripio-table td {
                 padding: 10px 12px;
@@ -678,6 +702,152 @@ $currentPage = basename($_SERVER['PHP_SELF']);
                 flex: 1;
                 justify-content: center;
             }
+        }
+
+        /* Mobile Bottom Navigation (Downbar) */
+        .mobile-bottom-nav {
+            display: none;
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            z-index: 1050;
+            background: var(--surface-white);
+            border-top: 1px solid var(--border-subtle);
+            box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.04);
+            padding: 8px 6px calc(8px + env(safe-area-inset-bottom));
+            justify-content: space-around;
+            align-items: center;
+        }
+
+        @media (max-width: 768px) {
+            .mobile-bottom-nav {
+                display: flex;
+            }
+        }
+
+        .mobile-bottom-item {
+            position: relative;
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            text-decoration: none;
+            color: var(--text-muted);
+            padding: 4px 2px;
+            transition: color 0.15s ease, transform 0.15s ease;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .mobile-bottom-item:active {
+            transform: scale(0.95);
+        }
+
+        .mobile-bottom-icon-wrap {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            height: 24px;
+        }
+
+        .mobile-bottom-item .mobile-bottom-icon {
+            font-size: 1.18rem;
+            color: var(--text-muted) !important;
+            transition: color 0.15s ease;
+        }
+
+        .mobile-bottom-label {
+            font-size: 0.68rem;
+            font-weight: 500;
+            line-height: 1.1;
+            letter-spacing: -0.01em;
+            white-space: nowrap;
+        }
+
+        .mobile-bottom-item.active {
+            color: var(--brand-blue);
+        }
+
+        .mobile-bottom-item.active .mobile-bottom-icon {
+            color: var(--brand-blue) !important;
+        }
+
+        .mobile-bottom-item.active .mobile-bottom-label {
+            font-weight: 700;
+        }
+
+        .mobile-bottom-badge {
+            position: absolute;
+            top: -5px;
+            right: -11px;
+            background: #EF4444;
+            color: #FFFFFF;
+            font-size: 0.6rem;
+            font-weight: 700;
+            line-height: 1;
+            padding: 2px 5px;
+            border-radius: 9999px;
+            border: 1.5px solid #FFFFFF;
+        }
+
+        /* Global form focus: plain neutral border, no blue shadow/ring */
+        input:focus,
+        input:focus-visible,
+        textarea:focus,
+        textarea:focus-visible,
+        select:focus,
+        select:focus-visible,
+        .form-control:focus,
+        .form-select:focus {
+            outline: none !important;
+            box-shadow: none !important;
+            border-color: #94A3B8 !important;
+        }
+
+        /* Ring Summary Cards */
+        .stat-ring-card {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 16px;
+            padding: 22px 16px;
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            height: 100%;
+            transition: border-color 0.2s ease;
+        }
+        .stat-ring-card:hover {
+            border-color: #CBD5E1;
+        }
+        .stat-ring-circle {
+            width: 52px;
+            height: 52px;
+            border-radius: 9999px;
+            border: 2px solid #2563EB;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 800;
+            font-size: 1.05rem;
+            color: var(--text-heading);
+            background: #FFFFFF;
+            line-height: 1;
+        }
+        .stat-ring-circle.ring-blue { border-color: #2563EB; }
+        .stat-ring-circle.ring-emerald { border-color: #10B981; }
+        .stat-ring-circle.ring-slate { border-color: #64748B; }
+        .stat-ring-circle.ring-amber { border-color: #F59E0B; }
+        .stat-ring-circle.ring-red { border-color: #EF4444; }
+        .stat-ring-label {
+            font-size: 0.85rem;
+            font-weight: 700;
+            color: var(--text-heading);
         }
     </style>
 </head>
@@ -727,6 +897,41 @@ $currentPage = basename($_SERVER['PHP_SELF']);
         </a>
     </aside>
 
+    <!-- Mobile Bottom Navigation (Downbar) -->
+    <nav class="mobile-bottom-nav" aria-label="Navigasi Mobile">
+        <a href="index.php" class="mobile-bottom-item <?= $currentPage === 'index.php' ? 'active' : '' ?>">
+            <span class="mobile-bottom-icon-wrap">
+                <i class="fa-solid fa-shapes mobile-bottom-icon"></i>
+            </span>
+            <span class="mobile-bottom-label">Beranda</span>
+        </a>
+        <a href="agents.php" class="mobile-bottom-item <?= ($currentPage === 'agents.php' || $currentPage === 'persona.php') ? 'active' : '' ?>">
+            <span class="mobile-bottom-icon-wrap">
+                <i class="fa-solid fa-robot mobile-bottom-icon"></i>
+            </span>
+            <span class="mobile-bottom-label">Agents</span>
+        </a>
+        <a href="reminders.php" class="mobile-bottom-item <?= $currentPage === 'reminders.php' ? 'active' : '' ?>">
+            <span class="mobile-bottom-icon-wrap">
+                <i class="fa-regular fa-calendar-check mobile-bottom-icon"></i>
+                <span class="mobile-bottom-badge">16</span>
+            </span>
+            <span class="mobile-bottom-label">Jadwal</span>
+        </a>
+        <a href="journals.php" class="mobile-bottom-item <?= $currentPage === 'journals.php' ? 'active' : '' ?>">
+            <span class="mobile-bottom-icon-wrap">
+                <i class="fa-solid fa-list-check mobile-bottom-icon"></i>
+            </span>
+            <span class="mobile-bottom-label">Tugas</span>
+        </a>
+        <a href="finance.php" class="mobile-bottom-item <?= $currentPage === 'finance.php' ? 'active' : '' ?>">
+            <span class="mobile-bottom-icon-wrap">
+                <i class="fa-solid fa-wallet mobile-bottom-icon"></i>
+            </span>
+            <span class="mobile-bottom-label">Keuangan</span>
+        </a>
+    </nav>
+
     <!-- Main Container -->
     <div class="app-main" id="appMain">
         <!-- Top Navigation Bar -->
@@ -746,7 +951,7 @@ $currentPage = basename($_SERVER['PHP_SELF']);
                 </a>
 
                 <div class="dropdown">
-                    <a href="#" class="topbar-user text-decoration-none dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">
+                    <a href="#" class="topbar-user text-decoration-none" data-bs-toggle="dropdown" aria-expanded="false">
                         <img src="../favicon-clean.png" class="user-avatar-circle" alt="Robin" style="object-fit: contain; background: #ffffff; padding: 3px;">
                         <i class="fa-solid fa-chevron-down text-muted" style="font-size: 0.7rem;"></i>
                     </a>

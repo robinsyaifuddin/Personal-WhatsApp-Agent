@@ -130,69 +130,45 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST' && $cached && (time() - ($cached['time
     </div>
 <?php endif; ?>
 
-<!-- 4 Stat Summary Cards (Oripio Style) -->
+<!-- 4 Stat Summary Cards -->
 <div class="row g-4 mb-4">
     <div class="col-lg-3 col-sm-6">
-        <div class="oripio-card h-100">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="text-muted fw-semibold small">Antrean Pesan Keluar</span>
-                <i class="fa-solid fa-paper-plane fs-5"></i>
-            </div>
-            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= count($msgQueueList) ?></h3>
-            <div class="d-flex justify-content-between align-items-center">
-                <span class="badge rounded-pill fw-bold" style="background: <?= count($msgQueueList) > 0 ? '#FEF3C7; color: #D97706' : '#ECFDF5; color: #059669' ?>; font-size: 0.72rem;">
-                    <?= count($msgQueueList) > 0 ? 'Dalam Antrean' : 'Antrean Bersih' ?>
-                </span>
-                <?php if (!empty($msgQueueList)): ?>
-                    <form method="POST" action="" class="m-0" onsubmit="return confirm('Kosongkan antrean pesan keluar?');">
-                        <input type="hidden" name="action" value="clear_messages_queue">
-                        <button type="submit" class="btn btn-sm btn-link text-danger p-0 text-decoration-none small fw-bold">Clear</button>
-                    </form>
-                <?php endif; ?>
-            </div>
+        <div class="stat-ring-card">
+            <div class="stat-ring-circle <?= count($msgQueueList) > 0 ? 'ring-amber' : 'ring-emerald' ?>"><?= count($msgQueueList) ?></div>
+            <div class="stat-ring-label">Antrean Pesan Keluar</div>
+            <?php if (!empty($msgQueueList)): ?>
+                <form method="POST" action="" class="m-0" onsubmit="return confirm('Kosongkan antrean pesan keluar?');">
+                    <input type="hidden" name="action" value="clear_messages_queue">
+                    <button type="submit" class="btn btn-sm btn-link text-danger p-0 text-decoration-none small fw-bold">Clear</button>
+                </form>
+            <?php endif; ?>
         </div>
     </div>
 
     <div class="col-lg-3 col-sm-6">
-        <div class="oripio-card h-100">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="text-muted fw-semibold small">Antrean Webhook Masuk</span>
-                <i class="fa-solid fa-inbox fs-5"></i>
-            </div>
-            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= (int)$wbCount ?></h3>
-            <div class="d-flex justify-content-between align-items-center">
-                <span class="badge rounded-pill fw-bold" style="background: <?= $wbCount > 0 ? '#EFF6FF; color: #2563EB' : '#F3F4F6; color: #6B7280' ?>; font-size: 0.72rem;">
-                    <?= $wbCount > 0 ? 'Menunggu Proses' : 'Stabil' ?>
-                </span>
-                <?php if ($wbCount > 0): ?>
-                    <form method="POST" action="" class="m-0" onsubmit="return confirm('Kosongkan antrean webhook?');">
-                        <input type="hidden" name="action" value="clear_webhooks_queue">
-                        <button type="submit" class="btn btn-sm btn-link text-warning p-0 text-decoration-none small fw-bold">Clear</button>
-                    </form>
-                <?php endif; ?>
-            </div>
+        <div class="stat-ring-card">
+            <div class="stat-ring-circle <?= $wbCount > 0 ? 'ring-blue' : 'ring-slate' ?>"><?= (int)$wbCount ?></div>
+            <div class="stat-ring-label">Antrean Webhook Masuk</div>
+            <?php if ($wbCount > 0): ?>
+                <form method="POST" action="" class="m-0" onsubmit="return confirm('Kosongkan antrean webhook?');">
+                    <input type="hidden" name="action" value="clear_webhooks_queue">
+                    <button type="submit" class="btn btn-sm btn-link text-warning p-0 text-decoration-none small fw-bold">Clear</button>
+                </form>
+            <?php endif; ?>
         </div>
     </div>
 
     <div class="col-lg-3 col-sm-6">
-        <div class="oripio-card h-100">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="text-muted fw-semibold small">Pesan Masuk (24 Jam)</span>
-                <i class="fa-solid fa-arrow-down-left fs-5"></i>
-            </div>
-            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= count($incomingJournal) ?></h3>
-            <span class="badge rounded-pill fw-bold" style="background: #ECFDF5; color: #059669; font-size: 0.72rem;">Tercatat Sistem</span>
+        <div class="stat-ring-card">
+            <div class="stat-ring-circle ring-emerald"><?= count($incomingJournal) ?></div>
+            <div class="stat-ring-label">Pesan Masuk (24 Jam)</div>
         </div>
     </div>
 
     <div class="col-lg-3 col-sm-6">
-        <div class="oripio-card h-100">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="text-muted fw-semibold small">Pesan Keluar (24 Jam)</span>
-                <i class="fa-solid fa-arrow-up-right fs-5"></i>
-            </div>
-            <h3 class="fw-extrabold mb-1" style="font-size: 1.85rem; color: var(--text-heading);"><?= count($outgoingJournal) ?></h3>
-            <span class="badge rounded-pill fw-bold" style="background: #EFF6FF; color: #2563EB; font-size: 0.72rem;">Terkirim Sukses</span>
+        <div class="stat-ring-card">
+            <div class="stat-ring-circle ring-blue"><?= count($outgoingJournal) ?></div>
+            <div class="stat-ring-label">Pesan Keluar (24 Jam)</div>
         </div>
     </div>
 </div>
